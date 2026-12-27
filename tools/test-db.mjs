@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict'
+import { randomUUID as id } from 'node:crypto'
+import { makeDb } from './db.mjs'
+const db = await makeDb()
+const q = async (t, p) => (await db.query(t, p)).rows
+const users = {}
+for (const n of ['boss', 'staff', 'partner', 'stranger']) users[n] = (await q('insert into auth.users (email) values ($1) returning id', [n + '@x.in']))[0].id
+const as = (n) => db.exec(`reset role; set app.uid = '${users[n] || ''}'; set role ${n ? 'authenticated' : 'anon'}`)
+const me = async () => (await q('select * from ng_me()'))[0]
+const no = (p, re) => assert.rejects(p, (e) => re.test(e.message) || assert.fail(e.message))
+const J = JSON.stringify
+const call = async (f, ...a) => (await q(`select ${f}(${a.map((_, i) => '$' + (i + 1)).join(',')}) x`, a))[0].x
+
+// logins
+await as('boss'); assert.equal((await me()).role, 'admin')
+for (const n of ['staff', 'partner', 'stranger']) { await as(n); assert.equal((await me()).role, 'pending') }
+await no(call('ng_set_role', users.stranger, 'admin'), /not allowed/)
+await as('boss'); await call('ng_set_role', users.staff, 'entry'); await call('ng_set_role', users.partner, 'view')
+await no(call('ng_set_role', users.boss, 'view'), /your own/)
+
+const D = (n = 0) => { const d = new Date(Date.now() + 5.5 * 36e5 - n * 864e5); return d.toISOString().slice(0, 10) }
+const row = (mill, first, weights, x = {}) => ({ mill, operator: 'A', hours: 11, feed: 3100, down: 1, why: 'Power cut', kwh: 250, mesh: '200 mesh', first, weights, ...x })
+await as('staff')
+const tx = await call('ng_save_shift', D(), 0, J([row(1, 10, [1002, 998]), row(2, 7, [1005])]))
+const count = async (t) => Number((await q(`select count(*) n from ${t}`))[0].n)
+assert.equal(await count('ng_bags'), 3)
+await no(call('ng_save_shift', D(), 1, J([row(1, 11, [990])])), /NG\(1\) 11 already exists/)
+assert.equal(await count('ng_shifts'), 2) // the failed save left nothing behind
+await no(call('ng_save_shift', D(-1), 0, J([row(1, 20, [990])])), /future/)
+await call('ng_save_shift', D(), 0, J([row(1, 12, [1001], { hours: 10 })])) // same shift again: corrected, not doubled
+assert.equal(await count('ng_shifts'), 2); assert.equal(await count('ng_bags'), 4)
+await no(call('ng_undo', tx), /changed again/)
+const tx2 = await call('ng_save_shift', D(), 1, J([row(1, 13, [1000], { down: 0 })]))
+await call('ng_undo', tx2); assert.equal(await count('ng_shifts'), 2); assert.equal(await count('ng_bags'), 4)
+await no(call('ng_undo', tx2), /Nothing/)
+
+// order, truck out with papers
+const o = id(), o2 = id()
+await call('ng_save_order', J({ id: o, customer: 'Acme', mesh: '200 mesh', kg: 5000, white: 94, fe: null, due: D(-3) }))
+await call('ng_save_order', J({ id: o2, customer: 'Beta', mesh: '200 mesh', kg: 5000 }))
+await call('ng_save_order', J({ id: o2, customer: 'Beta', mesh: '200 mesh', kg: 6000 }))
+assert.deepEqual((await q('select no, kg::int from ng_orders order by no')), [{ no: 'O-101', kg: 5000 }, { no: 'O-102', kg: 6000 }])
+const bags = await q('select id from ng_bags where mill = 1 order by no')
+await call('ng_save_lab', J([{ id: bags[0].id, white: 95.5, fe: 0.02, hold: false }, { id: bags[2].id, white: 80, fe: null, hold: true }]))
+const t = { id: id(), dir: 'out', date: D(), vehicle: ' ts 09 x 1 ', order_id: o, gross: 10000, tare: 8000, inv: 'INV-1', bags: [bags[0].id, bags[1].id] }
+await no(call('ng_add_truck', J({ ...t, bags: [bags[0].id, bags[2].id] })), /no longer in stock/)
+const tx3 = await call('ng_add_truck', J(t)); await call('ng_add_truck', J(t)) // sent twice
+assert.equal(await count('ng_trucks'), 1); assert.equal((await q('select vehicle from ng_trucks'))[0].vehicle, 'TS 09 X 1')
+await no(call('ng_add_truck', J({ ...t, id: id() })), /no longer in stock/)
+await no(call('ng_bag_change', bags[0].id, 900, null), /already been sent/)
+const pid = id()
+await q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'a')")
+await call('ng_add_paper', pid, t.id, 'pass', t.id + '/x.pdf', 'pass.pdf')
+await call('ng_undo', tx3); assert.equal(await count('ng_trucks'), 0); assert.equal(await count('ng_papers'), 0)
+assert.equal(await count("ng_bags where status = 'stock'"), 3)
+const tin = { id: id(), dir: 'in', date: D(), vehicle: 'TS 1', supplier: 'Quartz Co', gross: 35000, tare: 10000 }
+await call('ng_add_truck', J(tin)); await no(call('ng_add_truck', J({ ...tin, id: id(), gross: 1 })), /check constraint/)
+await call('ng_edit_truck', J({ ...tin, gross: 36000, inv: 'Q-9' }))
+await call('ng_add_truck', J({ ...t, id: (t.id = id()) })); await call('ng_delete_truck', t.id)
+assert.equal(await count("ng_bags where status = 'sent'"), 0)
+const tx4 = await call('ng_delete_bag', bags[2].id); await call('ng_undo', tx4); assert.equal(await count('ng_bags'), 4)
+
+// maintenance, empties, settings, numbering restart
+const j = id(); await call('ng_save_job', j, 1, 'Grease', true, 100); await call('ng_job_done', j)
+assert.equal(Number((await q('select last_hours from ng_jobs'))[0].last_hours), 10)
+await call('ng_add_move', id(), D(), 'in', 100, 'Opening'); await no(call('ng_add_move', id(), D(), 'in', -5, ''), /check constraint/)
+const set = { operators: ['A', 'B'], meshes: ['200 mesh'], restart: 'daily', low: 20, open_quartz: 40000, open_date: D(5) }
+await no(call('ng_save_settings', J(set)), /not allowed/)
+await as('boss'); await call('ng_save_settings', J(set))
+await call('ng_save_shift', D(1), 0, J([row(1, 10, [1000])])) // daily restart: 10 again on another day
+assert.ok((await q('select * from ng_log')).length > 20)
+
+// a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
+await as('partner'); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
+await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)
+await as('stranger'); for (const x of ['ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
+await as('staff'); for (const s of ["update ng_bags set kg = 1", "delete from ng_trucks", "update ng_users set role = 'admin'"]) await no(q(s), /permission denied/)
+await as(''); await no(q('select * from ng_bags'), /permission denied/); await no(q('select ng_me()'), /permission denied/); await no(call('ng_need', 'view'), /permission denied/)
+console.log('database: all tests passed')

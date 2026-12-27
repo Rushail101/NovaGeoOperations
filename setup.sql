@@ -1,0 +1,337 @@
+-- Nova Geo plant app: complete database setup. Paste all of it into the Supabase SQL Editor and run once.
+-- Safe to run again. Every table starts with ng_, so it does not touch tables of any other app in the same project.
+-- The app can only read tables; every change goes through the functions below, which check who is asking.
+
+do $$ begin if to_regclass('public.bank_txns') is not null then raise exception 'This is the finance project. Switch to the operations project (or a new one) and run it there. Nothing was changed.'; end if; end $$;
+
+-- ================= Tables =================
+create table if not exists ng_users (
+  id uuid primary key references auth.users(id) on delete cascade,
+  email text, name text,
+  role text not null default 'pending' check (role in ('admin','entry','view','pending','blocked')),
+  created_at timestamptz not null default now()
+);
+create table if not exists ng_settings (
+  id int primary key default 1 check (id = 1),
+  operators text[] not null default '{}',
+  meshes text[] not null default '{"200 mesh"}',
+  shift_names text[] not null default '{"Morning","Night"}',
+  restart text not null default 'never' check (restart in ('never','daily','monthly','yearly')),
+  low_empty int not null default 25,
+  open_quartz numeric not null default 0,
+  open_date date
+);
+insert into ng_settings (id) values (1) on conflict do nothing;
+
+create table if not exists ng_orders (
+  id uuid primary key, no text not null unique, customer text not null, mesh text not null,
+  kg numeric not null check (kg > 0), min_white numeric, max_fe numeric, due date,
+  closed boolean not null default false, created_at timestamptz not null default now()
+);
+create table if not exists ng_trucks (
+  id uuid primary key, dir text not null check (dir in ('in','out')), on_date date not null,
+  vehicle text not null, supplier text, order_id uuid references ng_orders(id),
+  gross numeric not null, tare numeric not null check (tare >= 0),
+  inv_no text, eway_no text, pass_no text,
+  imported boolean not null default false, -- came from the old app: not nagged about missing papers
+  created_by uuid default auth.uid(), created_at timestamptz not null default now(),
+  check (gross > tare), check ((dir = 'in' and supplier is not null) or (dir = 'out' and order_id is not null))
+);
+create table if not exists ng_papers (
+  id uuid primary key, truck_id uuid not null references ng_trucks(id) on delete cascade,
+  kind text not null check (kind in ('slip','invoice','eway','pass','other')), bucket text not null default 'ng-papers' check (bucket in ('ng-papers','photos')),
+  path text not null unique, name text not null,
+  created_by uuid default auth.uid(), created_at timestamptz not null default now()
+);
+create table if not exists ng_shifts (
+  id uuid primary key default gen_random_uuid(), on_date date not null, shift int not null, mill int not null check (mill in (1,2)),
+  operator text, hours numeric not null check (hours between 0 and 24), feed_kg numeric not null check (feed_kg >= 0),
+  down_h numeric not null default 0 check (down_h >= 0), why text, kwh numeric,
+  created_at timestamptz not null default now(),
+  unique (on_date, shift, mill), check (hours + down_h <= 24)
+);
+create table if not exists ng_bags (
+  id uuid primary key default gen_random_uuid(), mill int not null check (mill in (1,2)), no int not null check (no > 0),
+  old_no text unique, -- bags from the old app keep the number written on them, outside the new numbering
+  on_date date not null, shift int not null, kg numeric not null check (kg > 0), mesh text not null,
+  status text not null default 'stock' check (status in ('stock','hold','sent')),
+  white numeric, fe numeric, truck_id uuid references ng_trucks(id),
+  created_at timestamptz not null default now(),
+  check ((status = 'sent') = (truck_id is not null))
+);
+-- For a project where an earlier version of this file was already run
+alter table ng_papers add column if not exists bucket text not null default 'ng-papers' check (bucket in ('ng-papers','photos'));
+alter table ng_papers drop constraint if exists ng_papers_kind_check;
+alter table ng_papers add constraint ng_papers_kind_check check (kind in ('slip','invoice','eway','pass','other'));
+alter table ng_trucks add column if not exists imported boolean not null default false;
+alter table ng_bags add column if not exists old_no text unique;
+alter table ng_bags drop constraint if exists ng_bags_mill_no_on_date_key;
+create unique index if not exists ng_bags_no on ng_bags (mill, no, on_date) where old_no is null;
+create index if not exists ng_bags_truck on ng_bags (truck_id);
+create table if not exists ng_moves (
+  id uuid primary key, on_date date not null, kind text not null check (kind in ('in','damaged','fix')),
+  qty int not null check (qty <> 0 and (kind = 'fix' or qty > 0)), note text, created_at timestamptz not null default now()
+);
+create table if not exists ng_jobs (
+  id uuid primary key, mill int not null check (mill in (0,1,2)), name text not null,
+  by_hours boolean not null, every numeric not null check (every > 0),
+  last_hours numeric not null default 0, last_date date not null, created_at timestamptz not null default now()
+);
+alter table ng_jobs drop constraint if exists ng_jobs_mill_check;
+alter table ng_jobs add constraint ng_jobs_mill_check check (mill in (0,1,2));
+-- Who changed what. Also what Undo works from.
+create table if not exists ng_log (
+  id bigint generated always as identity primary key, at timestamptz not null default now(), tx bigint not null default txid_current(),
+  by_id uuid default auth.uid(), who text, tbl text not null, op text not null, row_id text not null, old jsonb, new jsonb, undone boolean not null default false
+);
+create index if not exists ng_log_tx on ng_log (tx);
+
+-- ================= Who may do what =================
+create or replace function ng_can(p text) returns boolean language sql stable security definer set search_path = public as $$
+  select exists (select 1 from ng_users where id = auth.uid() and (role = 'admin' or (p = 'entry' and role = 'entry') or (p = 'view' and role in ('entry','view'))))
+$$;
+create or replace function ng_need(p text) returns void language plpgsql stable security definer set search_path = public as $$
+begin if not ng_can(p) then raise exception 'Your login is not allowed to do this'; end if; end $$;
+create or replace function ng_today() returns date language sql stable as $$ select (now() at time zone 'Asia/Kolkata')::date $$;
+
+-- Called after every sign-in. The very first person becomes admin; everyone later waits for approval.
+create or replace function ng_me(p_name text default null) returns ng_users language plpgsql security definer set search_path = public as $$
+declare u ng_users;
+begin
+  if auth.uid() is null then raise exception 'Not signed in'; end if;
+  perform pg_advisory_xact_lock(724001);
+  select * into u from ng_users where id = auth.uid();
+  if not found then
+    insert into ng_users (id, email, name, role)
+    select a.id, a.email, coalesce(nullif(trim(p_name), ''), nullif(trim(a.raw_user_meta_data->>'name'), ''), split_part(a.email, '@', 1)),
+           case when exists (select 1 from ng_users) then 'pending' else 'admin' end
+      from auth.users a where a.id = auth.uid() returning * into u;
+  end if;
+  return u;
+end $$;
+create or replace function ng_set_role(p_id uuid, p_role text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('admin');
+  if p_id = auth.uid() then raise exception 'You cannot change your own access'; end if;
+  update ng_users set role = p_role where id = p_id;
+  return txid_current();
+end $$;
+
+-- ================= Change log =================
+create or replace function ng_log_row() returns trigger language plpgsql security definer set search_path = public as $$
+begin
+  insert into ng_log (who, tbl, op, row_id, old, new)
+  values ((select name from ng_users where id = auth.uid()), tg_table_name, tg_op,
+          case when tg_op = 'DELETE' then to_jsonb(old)->>'id' else to_jsonb(new)->>'id' end,
+          case when tg_op <> 'INSERT' then to_jsonb(old) end, case when tg_op <> 'DELETE' then to_jsonb(new) end);
+  return null;
+end $$;
+do $$ declare t text; begin
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs'] loop
+    execute format('drop trigger if exists ng_logged on %I', t);
+    execute format('create trigger ng_logged after insert or update or delete on %I for each row execute function ng_log_row()', t);
+  end loop;
+end $$;
+
+-- Takes back one save: your own, within 15 minutes, and only if nobody changed the same records since.
+create or replace function ng_undo(p_tx bigint) returns void language plpgsql security definer set search_path = public as $$
+declare r ng_log; cur jsonb; cols text; n int := 0;
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724002);
+  for r in select * from ng_log where tx = p_tx and by_id = auth.uid() and not undone and at > now() - interval '15 minutes'
+            and tbl not in ('ng_users','ng_papers') order by id desc loop
+    n := n + 1;
+    execute format('select to_jsonb(t) from %I t where t.id::text = $1', r.tbl) into cur using r.row_id;
+    if cur is distinct from r.new then raise exception 'This was changed again after you saved it, so it cannot be undone'; end if;
+    if r.op = 'INSERT' then execute format('delete from %I t where t.id::text = $1', r.tbl) using r.row_id;
+    elsif r.op = 'DELETE' then execute format('insert into %I select * from jsonb_populate_record(null::%I, $1)', r.tbl, r.tbl) using r.old;
+    else
+      select string_agg(quote_ident(column_name), ',') into cols from information_schema.columns where table_schema = 'public' and table_name = r.tbl;
+      execute format('update %I t set (%s) = (select %s from jsonb_populate_record(null::%I, $1)) where t.id::text = $2', r.tbl, cols, cols, r.tbl) using r.old, r.row_id;
+    end if;
+    update ng_log set undone = true where id = r.id;
+  end loop;
+  if n = 0 then raise exception 'Nothing to undo'; end if;
+end $$;
+
+-- ================= Production =================
+-- Bag numbers may not repeat inside one run (see "Bag numbers start again" in Plant setup)
+create or replace function ng_run(d date) returns date language sql stable security definer set search_path = public as $$
+  select case (select restart from ng_settings where id = 1) when 'daily' then d when 'monthly' then date_trunc('month', d)::date
+    when 'yearly' then (date_trunc('year', d - interval '3 months') + interval '3 months')::date else date '2000-01-01' end
+$$;
+create or replace function ng_bag_name(m int, n int, d date) returns text language sql immutable as $$ select to_char(d, 'DD/MM/YY') || ' NG(' || m || ') ' || n $$;
+
+-- p_rows: [{mill, operator, hours, feed, down, why, kwh, mesh, first, weights: [..]}]
+create or replace function ng_save_shift(p_date date, p_shift int, p_rows jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+declare r jsonb; w jsonb; m int; k int; taken text;
+begin
+  perform ng_need('entry');
+  if p_date is null or p_date > ng_today() then raise exception 'The production date cannot be in the future'; end if;
+  perform pg_advisory_xact_lock(724002);
+  for r in select * from jsonb_array_elements(p_rows) loop
+    m := (r->>'mill')::int;
+    insert into ng_shifts (on_date, shift, mill, operator, hours, feed_kg, down_h, why, kwh)
+    values (p_date, p_shift, m, r->>'operator', (r->>'hours')::numeric, (r->>'feed')::numeric, coalesce((r->>'down')::numeric, 0), nullif(r->>'why', ''), (r->>'kwh')::numeric)
+    on conflict (on_date, shift, mill) do update set operator = excluded.operator, hours = excluded.hours, feed_kg = excluded.feed_kg, down_h = excluded.down_h, why = excluded.why, kwh = excluded.kwh;
+    if jsonb_array_length(r->'weights') > 0 then
+      k := (r->>'first')::int;
+      if k is null or k < 1 then raise exception 'Mill %: enter the first bag number', m; end if;
+      select string_agg(ng_bag_name(mill, no, on_date), ', ' order by no) into taken from ng_bags
+       where old_no is null and mill = m and no between k and k + jsonb_array_length(r->'weights') - 1 and ng_run(on_date) = ng_run(p_date);
+      if taken is not null then raise exception '% already exists. Change the first bag number.', taken; end if;
+      for w in select * from jsonb_array_elements(r->'weights') loop
+        insert into ng_bags (mill, no, on_date, shift, kg, mesh) values (m, k, p_date, p_shift, (w#>>'{}')::numeric, r->>'mesh');
+        k := k + 1;
+      end loop;
+    end if;
+  end loop;
+  return txid_current();
+end $$;
+create or replace function ng_delete_shift(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if exists (select 1 from ng_bags b join ng_shifts s on s.id = p_id and b.mill = s.mill and b.on_date = s.on_date and b.shift = s.shift) then
+    raise exception 'Bags are saved on this shift. Delete those first.'; end if;
+  delete from ng_shifts where id = p_id;
+  return txid_current();
+end $$;
+create or replace function ng_bag_change(p_id uuid, p_kg numeric default null, p_hold boolean default null) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  update ng_bags set kg = coalesce(p_kg, kg), status = case when p_hold is null then status when p_hold then 'hold' else 'stock' end where id = p_id and status <> 'sent';
+  if not found then raise exception 'This bag has already been sent'; end if;
+  return txid_current();
+end $$;
+create or replace function ng_delete_bag(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  delete from ng_bags where id = p_id and status <> 'sent';
+  if not found then raise exception 'This bag has already been sent'; end if;
+  return txid_current();
+end $$;
+-- p_rows: [{id, white, fe, hold}]
+create or replace function ng_save_lab(p_rows jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+declare r jsonb;
+begin
+  perform ng_need('entry');
+  for r in select * from jsonb_array_elements(p_rows) loop
+    update ng_bags set white = (r->>'white')::numeric, fe = (r->>'fe')::numeric,
+      status = case when status = 'stock' and (r->>'hold')::boolean then 'hold' else status end where id = (r->>'id')::uuid;
+  end loop;
+  return txid_current();
+end $$;
+
+-- ================= Trucks and papers =================
+-- p: {id, dir, date, vehicle, supplier, order_id, gross, tare, inv, eway, pass, bags: [ids]}
+create or replace function ng_add_truck(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+declare n int; want int := coalesce(jsonb_array_length(p->'bags'), 0); t uuid := (p->>'id')::uuid;
+begin
+  perform ng_need('entry');
+  if exists (select 1 from ng_trucks where id = t) then return txid_current(); end if;  -- the same save sent twice
+  if (p->>'date')::date > ng_today() then raise exception 'The date cannot be in the future'; end if;
+  if p->>'dir' = 'out' and want = 0 then raise exception 'Pick the bags on this truck'; end if;
+  insert into ng_trucks (id, dir, on_date, vehicle, supplier, order_id, gross, tare, inv_no, eway_no, pass_no)
+  values (t, p->>'dir', (p->>'date')::date, upper(trim(p->>'vehicle')), nullif(trim(p->>'supplier'), ''), (p->>'order_id')::uuid, (p->>'gross')::numeric, (p->>'tare')::numeric,
+          nullif(trim(p->>'inv'), ''), nullif(trim(p->>'eway'), ''), nullif(trim(p->>'pass'), ''));
+  if want > 0 then
+    update ng_bags set status = 'sent', truck_id = t where status = 'stock' and id in (select (x#>>'{}')::uuid from jsonb_array_elements(p->'bags') x);
+    get diagnostics n = row_count;
+    if n <> want then raise exception 'Some of these bags are no longer in stock. Refresh and pick again.'; end if;
+  end if;
+  return txid_current();
+end $$;
+create or replace function ng_edit_truck(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if (p->>'date')::date > ng_today() then raise exception 'The date cannot be in the future'; end if;
+  update ng_trucks set on_date = (p->>'date')::date, vehicle = upper(trim(p->>'vehicle')), supplier = case when dir = 'in' then nullif(trim(p->>'supplier'), '') end,
+    gross = (p->>'gross')::numeric, tare = (p->>'tare')::numeric, inv_no = nullif(trim(p->>'inv'), ''), eway_no = nullif(trim(p->>'eway'), ''), pass_no = nullif(trim(p->>'pass'), '')
+  where id = (p->>'id')::uuid;
+  return txid_current();
+end $$;
+create or replace function ng_delete_truck(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  update ng_bags set status = 'stock', truck_id = null where truck_id = p_id;
+  delete from ng_trucks where id = p_id;
+  return txid_current();
+end $$;
+create or replace function ng_add_paper(p_id uuid, p_truck uuid, p_kind text, p_path text, p_name text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  insert into ng_papers (id, truck_id, kind, path, name) values (p_id, p_truck, p_kind, p_path, p_name) on conflict (id) do nothing;
+  return txid_current();
+end $$;
+create or replace function ng_delete_paper(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); delete from ng_papers where id = p_id; return txid_current(); end $$;
+
+-- ================= Everything else =================
+create or replace function ng_save_order(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+declare i uuid := (p->>'id')::uuid; n int;
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724003);
+  select coalesce(max(substring(no from '^O-([0-9]+)$')::int), 100) + 1 into n from ng_orders;
+  insert into ng_orders (id, no, customer, mesh, kg, min_white, max_fe, due, closed)
+  values (i, 'O-' || n, trim(p->>'customer'), p->>'mesh', (p->>'kg')::numeric, (p->>'white')::numeric, (p->>'fe')::numeric, (p->>'due')::date, coalesce((p->>'closed')::boolean, false))
+  on conflict (id) do update set customer = excluded.customer, mesh = excluded.mesh, kg = excluded.kg, min_white = excluded.min_white, max_fe = excluded.max_fe, due = excluded.due, closed = excluded.closed;
+  return txid_current();
+end $$;
+create or replace function ng_add_move(p_id uuid, p_date date, p_kind text, p_qty int, p_note text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  insert into ng_moves (id, on_date, kind, qty, note) values (p_id, p_date, p_kind, p_qty, nullif(trim(p_note), '')) on conflict (id) do nothing;
+  return txid_current();
+end $$;
+create or replace function ng_mill_hours(m int) returns numeric language sql stable security definer set search_path = public as $$ select coalesce(sum(hours), 0) from ng_shifts where mill = m $$;
+create or replace function ng_save_job(p_id uuid, p_mill int, p_name text, p_by_hours boolean, p_every numeric) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  insert into ng_jobs (id, mill, name, by_hours, every, last_hours, last_date) values (p_id, p_mill, trim(p_name), p_by_hours, p_every, ng_mill_hours(p_mill), ng_today()) on conflict (id) do nothing;
+  return txid_current();
+end $$;
+create or replace function ng_job_done(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); update ng_jobs set last_hours = ng_mill_hours(mill), last_date = ng_today() where id = p_id; return txid_current(); end $$;
+create or replace function ng_delete_job(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); delete from ng_jobs where id = p_id; return txid_current(); end $$;
+create or replace function ng_save_settings(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('admin');
+  update ng_settings set operators = array(select jsonb_array_elements_text(p->'operators')), meshes = array(select jsonb_array_elements_text(p->'meshes')),
+    restart = p->>'restart', low_empty = (p->>'low')::int, open_quartz = (p->>'open_quartz')::numeric, open_date = (p->>'open_date')::date where id = 1;
+  return txid_current();
+end $$;
+
+-- ================= Locks =================
+do $$ declare t text; begin
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_log'] loop
+    execute format('alter table %I enable row level security', t);
+    execute format('revoke all on %I from anon, authenticated', t);
+    execute format('grant select on %I to authenticated', t);
+    execute format('drop policy if exists ng_read on %I', t);
+    execute format('create policy ng_read on %I for select to authenticated using (%s)', t,
+      case t when 'ng_users' then '(id = (select auth.uid())) or (select ng_can(''admin''))' when 'ng_log' then '(select ng_can(''admin''))' else '(select ng_can(''view''))' end);
+  end loop;
+end $$;
+do $$ declare f regprocedure; begin
+  for f in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname like 'ng\_%' loop
+    execute format('revoke execute on function %s from public, anon, authenticated', f);
+    if f::text !~ '^ng_(need|log_row|run|mill_hours)\(' then execute format('grant execute on function %s to authenticated', f); end if;
+  end loop;
+end $$;
+
+-- ================= File storage (private) =================
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('ng-papers', 'ng-papers', false, 15728640, '{application/pdf,image/jpeg,image/png,image/webp}')
+on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+drop policy if exists ng_papers_read on storage.objects;
+drop policy if exists ng_papers_add on storage.objects;
+drop policy if exists ng_papers_delete on storage.objects;
+create policy ng_papers_read on storage.objects for select to authenticated using (bucket_id = 'ng-papers' and public.ng_can('view'));
+-- Papers of the old app stay where they are; everyone who may use this app can open them
+drop policy if exists ng_old_papers_read on storage.objects;
+create policy ng_old_papers_read on storage.objects for select to authenticated using (bucket_id = 'photos' and public.ng_can('view') and exists (select 1 from public.ng_papers p where p.bucket = 'photos' and p.path = name));
+create policy ng_papers_add on storage.objects for insert to authenticated with check (bucket_id = 'ng-papers' and public.ng_can('entry'));
+create policy ng_papers_delete on storage.objects for delete to authenticated using (bucket_id = 'ng-papers' and public.ng_can('entry'));
