@@ -9,7 +9,7 @@ import { ASSIGNABLE_ROLES, ROLE_LABELS } from '../perms.js'
 const ROLE_HELP = {
   admin: 'Everything, including users, settings, deleting records and the audit trail.',
   supervisor: 'Orders, dispatch, masters, QC hold, approving lab reports and everything below. Cannot delete or manage users.',
-  weighbridge: 'Inbound weighments, dispatch (with bag scan), papers and invoice numbers.',
+  weighbridge: 'Inbound weighments, dispatch (by bag number), papers and invoice numbers.',
   operator: 'Mill runs, batches, packing and labels, downtime, dust, stock movements.',
   maintenance: 'Maintenance logs and schedules, assets, lining inspections, spares, downtime.',
   lab: 'Enters lab reports and uploads outside lab reports. Cannot approve them. Otherwise read-only.',

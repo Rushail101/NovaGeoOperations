@@ -19,7 +19,7 @@ export default function Shipments() {
         <Weighments only="inbound" title="Inbound quartz" />
       ) : (
         <>
-          <p className="muted">Scan or type each bag's serial number, enter the weighbridge gross and tare, and the app compares the bag total with the weighbridge net before you confirm.</p>
+          <p className="muted">Type each bag's number, enter the weighbridge gross and tare, and the app compares the bag total with the weighbridge net before you confirm.</p>
           <Dispatch />
         </>
       )}

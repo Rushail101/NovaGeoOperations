@@ -1,4 +1,5 @@
 import { DataPage, useRows, opts, fmtDate, fmtDateTime, gradeLabel, Badge } from '../lib.jsx'
+import { useMillFilter } from '../Mills.jsx'
 import { useMeshes, gradeMeshFields } from '../meshes.js'
 import { supabase } from '../supabase.js'
 import { useAuth } from '../auth.jsx'
@@ -6,7 +7,7 @@ import { canHold } from '../perms.js'
 import { checkSpec, effectiveSpec } from '../spec.js'
 
 export async function certificate(b, user) {
-  const { data: bags, error } = await supabase.from('bags').select('bag_no, bag_type, weight_kg').eq('batch_id', b.id).neq('status', 'rejected').order('bag_no').limit(2000)
+  const { data: bags, error } = await supabase.from('bags').select('bag_no, bag_type, weight_kg').eq('batch_id', b.id).neq('status', 'rejected').order('serial_no').order('bag_no').limit(2000)
   if (error) return alert(error.message)
   const { exportReport } = await import('../pdf.js')
   const kg = (x) => Number(x).toLocaleString('en-IN', { maximumFractionDigits: 2 })
@@ -31,12 +32,13 @@ export async function certificate(b, user) {
 
 export default function Batches() {
   const { name, role } = useAuth()
+  const [mill, millTabs] = useMillFilter()
   const mills = useRows('mills', { order: 'name', asc: true })
   const grades = useRows('grades', { order: 'name', asc: true })
   const meshes = useMeshes()
   const runs = useRows('mill_runs', { select: 'id, started_at, mills(name)', order: 'started_at', limit: 100 })
   const lots = useRows('weighments', { select: 'lot_no', eq: ['type', 'inbound'], order: 'weighed_at', limit: 300 })
-  const bags = useRows('bags', { select: 'batch_id, status, weight_kg', limit: 5000 })
+  const bags = useRows('bags', { select: 'id, batch_id, status, weight_kg', order: 'id', limit: 50000 })
 
   const stats = {}
   for (const b of bags.rows) {
@@ -70,20 +72,23 @@ export default function Batches() {
 
   return (
     <DataPage
-      title="Lots (batches)"
+      key={mill}
+      eq={mill ? ['mill_id', mill] : undefined}
+      title="Lots"
+      addable={false}
       table="batches"
       select="*, mills(name), grades(name, spec_min_sio2, spec_max_fe2o3, spec_max_moisture, spec_min_whiteness), grade_meshes(mesh, spec_min_sio2, spec_max_fe2o3, spec_max_moisture, spec_min_whiteness)"
       dateField="produced_on"
       fields={fields}
-      defaults={{ produced_on: new Date().toLocaleDateString('en-CA') }}
+      defaults={{ mill_id: mill, produced_on: new Date().toLocaleDateString('en-CA') }}
       rowActions={(r) => <button className="link" onClick={() => certificate(r, name)}>Certificate</button>}
-      extra={<p className="muted">A batch is one production lot. Its lab values are filled in automatically from the newest approved report on the Lab page; type them here only if you have no lab report. Open the Lab reports tab to enter a test, upload an outside lab's report or print a Certificate of Analysis. The batch number is generated automatically. Pack its bags on the Bags tab. A supervisor can put a batch on QC hold if a test fails.</p>}
+      extra={<>{millTabs}<p className="muted">Each jumbo bag is one lot with the same number. Lots appear here when bags are added on the Bags page. A lot's lab values are filled in automatically from the newest approved report on the Lab page; type them here only if you have no lab report. Open the Lab reports tab to enter a test, upload an outside lab's report or print a Certificate of Analysis. The batch number is generated automatically. Pack its bags on the Bags tab. A supervisor can put a batch on QC hold if a test fails.</p></>}
       columns={[
-        { label: 'Batch', render: (r) => <strong>{r.batch_no}</strong> },
+        { label: 'Lot no.', render: (r) => <strong>{r.batch_no}</strong> },
         { label: 'Date', render: (r) => fmtDate(r.produced_on) },
         { label: 'Mill', render: (r) => r.mills?.name },
         { label: 'Grade / mesh', render: (r) => gradeLabel(r.grades, r.grade_meshes) },
-        { label: 'Lot', key: 'inbound_lot_no' },
+        { label: 'Quartz lot', key: 'inbound_lot_no' },
         { label: 'Whiteness', render: (r) => r.whiteness_pct ?? '-' },
         { label: 'SiO2', render: (r) => r.sio2_pct ?? '-' },
         { label: 'Fe2O3', render: (r) => r.fe2o3_pct ?? '-' },

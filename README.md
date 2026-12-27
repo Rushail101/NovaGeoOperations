@@ -12,6 +12,7 @@ Operations-only ERP for the ball mill plant: orders, weighments, mill runs, batc
 7. `migration_v6.sql` (QC by bag, 1 kg pouches, standard maintenance checklist, upload storage re-check)
 8. `migration_v7.sql` (links to the finance ERP)
 9. `migration_v8.sql` (washing plant, mineral stock account, worker health, monitoring, incidents, statutory returns)
+10. `migration_v9.sql` (jumbo bag numbers per mill, stock per mill, empty jumbo bags)
 
 Each migration can be re-run safely. Then in Authentication > Providers > Email turn **off** "Confirm email". The first person to sign up becomes **admin**; give the admin a long password (12+ characters), not a short PIN.
 
@@ -119,3 +120,20 @@ Run `migration_v8.sql`. Then:
 The forms, due dates and frequencies in the starter list follow the usual Telangana / Andhra Pradesh practice;
 confirm them with your AD Mines office, pollution board consent order and Factories inspector, and edit them under
 Compliance › Returns & dates.
+
+## 17. Two mills and jumbo bags (v9)
+Run `migration_v9.sql`, then deploy the app. Check Masters > Mills shows numbers 1 and 2.
+- **Numbers**: `26/12/26 NG(1) 10` = production date, Nova Geo, mill in brackets, running number of that mill. Every jumbo is its
+  own lot, so this is both the bag and the lot number.
+- **Bags > Add filled jumbo bags**: pick mill, date and grade, type the weights. The first time for each mill, type the number written
+  on the first bag; after that the app carries on by itself. Older bags can be added with their own date and number.
+  A number already used is refused. Entries made with no signal are checked when they are sent.
+- **Restart**: Masters > Settings, `never` (default), `daily`, `monthly` or `yearly` (1 April).
+- The mill and date of a numbered lot cannot be edited. Reject the bag and enter it again.
+- **Typing numbers**: `NG(1) 10` or `ng1 10` is enough. If numbers have restarted and two match, the app asks for the date.
+- **QR**: labels and camera scanning are switched off in `src/features.js` (`QR = false`). Sections above that mention QR apply only when it is on.
+- **Per mill**: the Dashboard shows output, feed, yield, hours, downtime and kWh/t for each mill; Bags, Mill runs and Lots have
+  mill buttons; the Stock position report has a section by mill.
+- **Bags > Empty jumbo bags**: enter the opening count as the first "Received", then only deliveries, damage and corrections.
+  Each filled jumbo is taken off automatically (also if it is later rejected). Set the warning level in Masters > Settings.
+- Tests: `node tools/test-mills.mjs` runs every migration and checks the numbering and jumbo stock.

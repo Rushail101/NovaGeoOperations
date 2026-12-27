@@ -19,7 +19,7 @@ export function useFinance(body, { enabled = true } = {}) {
     if (!force && hit && Date.now() - hit.at < 5 * 60 * 1000) return setSt({ rows: hit.rows, loading: false, error: null })
     setSt((s) => ({ ...s, loading: true, error: null }))
     try {
-      const { rows } = await financeCall(body)
+      const { rows = [] } = await financeCall(body)
       cache.set(key, { at: Date.now(), rows })
       setSt({ rows, loading: false, error: null })
     } catch (e) {

@@ -9,7 +9,8 @@ export const TABLES = [
   'profiles', 'mills', 'customers', 'suppliers', 'grades', 'orders', 'weighments', 'mill_runs',
   'assets', 'maintenance_schedules', 'maintenance_logs', 'lining_inspections', 'batches', 'bags',
   'spare_items', 'spare_moves', 'downtime', 'shift_notes', 'dust_logs', 'grade_meshes', 'licences', 'vehicles',
-  'stock_counts', 'plant_settings', 'audit_log',
+  'stock_counts', 'plant_settings', 'audit_log', 'counters', 'alert_log', 'jumbo_moves',
+  'lab_reports', 'qc_samples', 'washing_runs', 'workers', 'worker_medicals', 'env_monitoring', 'incidents', 'statutory_items',
 ]
 const PAGE = 1000
 

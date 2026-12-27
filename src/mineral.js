@@ -8,6 +8,8 @@
 // Washing rejects and dumped dust are reported as wastes, not stock.
 
 const n = (v) => Number(v) || 0
+// The plant's calendar day, not the UTC one (they differ from midnight to 5:30 am)
+const istDay = (d) => (d ? new Date(d).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : '')
 const KEYS = ['raw_in_kg', 'raw_to_wash_kg', 'raw_to_mill_kg', 'washed_out_kg', 'wash_rejects_kg', 'washed_to_mill_kg', 'powder_made_kg', 'dispatched_kg', 'dust_dumped_kg']
 
 function apply(bal, r) {
@@ -46,7 +48,7 @@ export function mineralLedger(rows, from, to, opening0 = { raw: 0, washed: 0, po
 export function movementIssues(weighments, today = new Date().toLocaleDateString('en-CA'), variancePct = 2) {
   const out = []
   for (const w of weighments) {
-    const day = String(w.weighed_at || '').slice(0, 10)
+    const day = istDay(w.weighed_at)
     const who = w.vehicle_no || w.id?.slice(0, 8)
     if (w.type === 'inbound') {
       if (!w.permit_no) out.push({ id: w.id, day, level: 'red', text: `Inbound ${who}: no transit permit number` })

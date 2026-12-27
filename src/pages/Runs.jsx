@@ -1,7 +1,9 @@
 import { DataPage, useRows, opts, fmtKg, fmtDateTime, toLocalInput, gradeLabel } from '../lib.jsx'
+import { useMillFilter } from '../Mills.jsx'
 import { useMeshes, gradeMeshFields } from '../meshes.js'
 
 export default function Runs() {
+  const [mill, millTabs] = useMillFilter()
   const mills = useRows('mills', { order: 'name', asc: true })
   const grades = useRows('grades', { order: 'name', asc: true })
   const meshes = useMeshes()
@@ -26,18 +28,23 @@ export default function Runs() {
   ]
 
   const extra = (
+    <>
+    {millTabs}
     <div className="stats">
-      {hours.rows.map((h) => (
+      {hours.rows.filter((h) => !mill || h.mill_id === mill).map((h) => (
         <div className="stat" key={h.mill_id}>
           <div className="label">{millName[h.mill_id] || 'Mill'} total run-hours</div>
           <div className="value">{Number(h.total_hours).toFixed(1)} h</div>
         </div>
       ))}
     </div>
+    </>
   )
 
   return (
     <DataPage
+      key={mill}
+      eq={mill ? ['mill_id', mill] : undefined}
       title="Mill runs"
       table="mill_runs"
       select="*, mills(name), grades(name), grade_meshes(mesh), orders(order_no)"
@@ -46,7 +53,7 @@ export default function Runs() {
       offline
       offlineLabel={(p) => `Mill run: ${fmtKg(p.output_kg)} output`}
       fields={fields}
-      defaults={{ started_at: toLocalInput() }}
+      defaults={{ started_at: toLocalInput(), mill_id: mill }}
       extra={extra}
       columns={[
         { label: 'Mill', render: (r) => r.mills?.name },

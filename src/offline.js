@@ -1,7 +1,7 @@
 // Offline support.
 //  - reads are cached on the device and shown (marked as saved data) when there is no signal
 //  - new records and a few actions (pack bags, dispatch, mark maintenance done) are saved in an outbox and sent later
-//  - bag numbers are reserved in blocks, so bags can be numbered and labelled while offline
+//  - jumbo numbers follow the number written on the bag; a clash is reported when the entry is sent
 import { useSyncExternalStore } from 'react'
 import { supabase, configured } from './supabase.js'
 
@@ -128,7 +128,6 @@ export async function flush() {
   if (synced) {
     window.dispatchEvent(new CustomEvent('outbox-synced'))
     refreshBagIndex()
-    ensureBagBlock()
   }
 }
 const isOnlineish = () => state.onLine // try even if netDown: the attempt itself finds out
@@ -147,12 +146,12 @@ export async function saveInsert(table, payload, label) {
 }
 
 // Call a database function now, or queue it if there is no signal. Returns { data } or { queued: true }.
-export async function callRpc(fn, args, label) {
+export async function callRpc(fn, args, label, extra) {
   const { data, error } = await supabase.rpc(fn, args)
   noteNetwork(error)
   if (!error) return { data }
   if (isNetworkError(error)) {
-    await enqueue({ kind: 'rpc', fn, args, label })
+    await enqueue({ kind: 'rpc', fn, args, label, ...extra })
     return { queued: true }
   }
   throw error
@@ -166,37 +165,21 @@ export function cacheSet(key, value) {
   return kvSet('c:' + key, value)
 }
 
-// ---------- bag number blocks ----------
-const pad = (n) => String(n).padStart(4, '0')
-export async function bagNumbersLeft() {
-  const blocks = (await kvGet('bagblocks')) || []
-  return blocks.reduce((a, b) => a + (b.last - b.next + 1), 0)
-}
-let reserving = false
-export async function ensureBagBlock(min = 150) {
-  if (reserving || !isOnline()) return
-  reserving = true
-  try {
-    if ((await bagNumbersLeft()) >= min) return
-    const { data, error } = await supabase.rpc('reserve_bag_numbers', { p_count: 300 })
-    noteNetwork(error)
-    if (error || !data) return
-    const blocks = (await kvGet('bagblocks')) || []
-    blocks.push({ day: data.day, next: data.first, last: data.last })
-    await kvSet('bagblocks', blocks)
-  } finally {
-    reserving = false
+// ---------- next jumbo number ----------
+// The server's answer, moved on past anything still waiting on this device. null = nothing numbered yet for this mill.
+export async function nextJumboNo(millId, dateIso, restarts) {
+  const key = 'nextjumbo:' + millId
+  let next = null
+  const { data, error } = await supabase.rpc('next_jumbo_no', { p_mill: millId, p_date: dateIso })
+  noteNetwork(error)
+  if (!error) { next = data; await kvSet(key, data) }
+  else if (isNetworkError(error)) next = (await kvGet(key)) ?? null
+  else throw error
+  for (const i of state.items) {
+    if (i.fn !== 'create_jumbos' || i.args.p_mill !== millId || (restarts && i.args.p_date !== dateIso)) continue
+    next = Math.max(next || 0, i.args.p_first + i.args.p_weights.length)
   }
-}
-export async function takeBagNumbers(n) {
-  const blocks = (await kvGet('bagblocks')) || []
-  const out = []
-  for (const b of blocks) {
-    while (out.length < n && b.next <= b.last) out.push(`NG-${b.day}-${pad(b.next++)}`)
-  }
-  if (out.length < n) throw new Error('Not enough bag numbers saved on this device. Connect to the internet once to get more.')
-  await kvSet('bagblocks', blocks.filter((b) => b.next <= b.last))
-  return out
+  return next
 }
 
 // ---------- local index of bags in stock (so scanning works offline) ----------
@@ -217,7 +200,7 @@ export async function refreshBagIndex() {
     }
     // keep bags that were made offline and have not synced yet
     const old = (await kvGet('bagindex')) || { bags: {} }
-    const pending = new Set(state.items.filter((i) => i.fn === 'create_bags_numbered').flatMap((i) => i.args.p_bag_nos))
+    const pending = new Set(state.items.flatMap((i) => i.bagNos || (i.fn === 'create_bags_numbered' ? i.args.p_bag_nos : [])))
     for (const no of pending) if (old.bags[no]) bags[no] = old.bags[no]
     // and drop bags that a queued dispatch has already taken
     for (const i of state.items.filter((x) => x.fn === 'dispatch_bags')) i.args.p_bag_nos.forEach((no) => delete bags[no])
@@ -236,19 +219,29 @@ export async function indexRemoveBags(nos) {
   nos.forEach((n) => delete idx.bags[n])
   await kvSet('bagindex', idx)
 }
+// "NG(1) 10" without a date matches the bag whose number ends that way; two matches (after a restart) need the date.
+const isShort = (no) => /^NG\(/.test(no)
+const oneOf = (no, list) =>
+  !list.length ? { error: `${no}: no such bag` } : list.length > 1 ? { error: `There is more than one ${no}. Type the date in front, like ${list[0].bag_no}` } : { bag: list[0] }
+export async function findBag(no, select) {
+  const q = supabase.from('bags').select(select)
+  const { data, error } = await (isShort(no) ? q.like('bag_no', '% ' + no) : q.eq('bag_no', no)).order('packed_at', { ascending: false }).limit(2)
+  noteNetwork(error)
+  if (error) return { error: error.message, network: isNetworkError(error) }
+  return oneOf(no, data)
+}
 // -> { bag } | { error }
 export async function lookupBag(no) {
   if (isOnline()) {
-    const { data, error } = await supabase.from('bags').select(BAG_SELECT).eq('bag_no', no).maybeSingle()
-    noteNetwork(error)
-    if (!error) return data ? { bag: data } : { error: `${no}: no such bag` }
-    if (!isNetworkError(error)) return { error: error.message }
+    const r = await findBag(no, BAG_SELECT)
+    if (!r.network) return r
   }
   const idx = await kvGet('bagindex')
   if (!idx) return { error: 'No signal and no saved bag list on this device yet. Open Dispatch once with a connection.' }
-  const bag = idx.bags[no]
-  return bag ? { bag, local: true } : { error: `${no} is not in the saved stock list (it may be dispatched, or packed after the list was saved)` }
+  const r = oneOf(no, Object.values(idx.bags).filter((b) => (isShort(no) ? b.bag_no.endsWith(' ' + no) : b.bag_no === no)))
+  return r.bag ? { ...r, local: true } : r
 }
+export const stockNumbers = async () => Object.keys((await kvGet('bagindex'))?.bags || {})
 
 // ---------- start-up ----------
 let started = false
@@ -256,7 +249,7 @@ export async function startSync() {
   if (started || !configured) return
   started = true
   set({ items: (await kvGet('outbox')) || [] })
-  window.addEventListener('online', () => { set({ onLine: true, netDown: false }); flush(); refreshBagIndex(); ensureBagBlock() })
+  window.addEventListener('online', () => { set({ onLine: true, netDown: false }); flush(); refreshBagIndex() })
   window.addEventListener('offline', () => set({ onLine: false }))
   setInterval(async () => {
     if (!state.onLine) return
@@ -272,5 +265,4 @@ export async function startSync() {
   }, 15000)
   flush()
   refreshBagIndex()
-  ensureBagBlock()
 }

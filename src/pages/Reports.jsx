@@ -21,6 +21,15 @@ const group = (rows, key) => {
   }
   return [...m.entries()]
 }
+// Every row, read 1,000 at a time (the server's limit per request)
+async function allRows(make) {
+  const rows = []
+  for (;;) {
+    const d = must(await make().range(rows.length, rows.length + 999))
+    rows.push(...d)
+    if (d.length < 1000) return rows
+  }
+}
 const must = ({ data, error }) => {
   if (error) throw new Error(error.message)
   return data || []
@@ -125,7 +134,7 @@ export const REPORTS = [
     ranged: true,
     async build(p) {
       const w = must(await supabase.from('weighments').select('*, orders(order_no, customers(name))').eq('type', 'dispatch').gte('weighed_at', p.fromIso).lte('weighed_at', p.toIso).order('weighed_at'))
-      const bags = must(await supabase.from('bags').select('dispatch_weighment_id').not('dispatch_weighment_id', 'is', null).gte('dispatched_at', p.fromIso).lte('dispatched_at', p.toIso).limit(5000))
+      const bags = await allRows(() => supabase.from('bags').select('id, dispatch_weighment_id').not('dispatch_weighment_id', 'is', null).gte('dispatched_at', p.fromIso).lte('dispatched_at', p.toIso).order('id'))
       const cnt = {}
       bags.forEach((b) => (cnt[b.dispatch_weighment_id] = (cnt[b.dispatch_weighment_id] || 0) + 1))
       return {
@@ -155,7 +164,7 @@ export const REPORTS = [
     ranged: false,
     async build() {
       const [st] = must(await supabase.from('stock_summary').select('*'))
-      const bags = must(await supabase.from('bags').select('weight_kg, bag_type, batches(batch_no, sio2_pct, fe2o3_pct, grades(name), grade_meshes(mesh))').eq('status', 'in_stock').limit(5000))
+      const bags = await allRows(() => supabase.from('bags').select('id, weight_kg, bag_type, batches(batch_no, sio2_pct, fe2o3_pct, grades(name), grade_meshes(mesh), mills(name))').eq('status', 'in_stock').order('id'))
       const bulk = Number(st.dispatched_kg) - Number(st.dispatched_bags_kg)
       return {
         title: 'Stock position',
@@ -166,7 +175,11 @@ export const REPORTS = [
           ['Packed, ready to dispatch', `${n(st.packed_in_stock_kg)} kg in ${st.bags_in_stock} bags`],
         ],
         sections: [{
-          heading: 'Packed stock by batch',
+          heading: 'Packed stock by mill',
+          columns: [C('Mill'), C('Type'), R('Bags'), R('Weight (kg)')],
+          rows: group(bags, (b) => `${b.batches?.mills?.name || 'No mill'}|${b.bag_type}`).map(([k, rs]) => [...k.split('|'), rs.length, n(sum(rs, (x) => x.weight_kg))]),
+        }, {
+          heading: 'Packed stock by lot',
           columns: [C('Batch'), C('Grade'), C('Type'), R('Bags'), R('Weight (kg)'), R('SiO2 %'), R('Fe2O3 %')],
           rows: group(bags, (b) => `${b.batches?.batch_no}|${b.bag_type}`).map(([k, rs]) => {
             const b = rs[0]

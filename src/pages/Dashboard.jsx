@@ -4,6 +4,7 @@ import { mineralLedger } from '../mineral.js'
 import { computeDue } from '../due.js'
 import { missingPapers, permitProblems } from '../papers.js'
 import { useSync } from '../offline.js'
+import { MillCards } from '../Mills.jsx'
 
 const PERIODS = [['today', 'Today'], ['7d', 'Last 7 days'], ['month', 'This month'], ['all', 'All time']]
 const sinceOf = (p) => {
@@ -31,9 +32,10 @@ export default function Dashboard() {
   const licences = useRows('licences', { order: 'valid_until', asc: true })
   const leases = useRows('suppliers', { select: 'id, name, lease_valid_until' })
   const settings = useRows('plant_settings')
+  const jumboStock = useRows('jumbo_empty_stock')
   const sync = useSync()
   // v8 compliance registers (empty lists until migration_v8.sql is run)
-  const daily = useRows('mineral_daily', { limit: 20000 })
+  const daily = useRows('mineral_daily', { order: 'day', asc: true, limit: 20000 })
   const statutory = useRows('statutory_items', { order: 'next_due', asc: true })
   const medStatus = useRows('worker_health_status', { select: 'id, name, next_exam_due, left_on' })
   const incidents = useRows('incidents', { select: 'id, kind, severity, occurred_at, reported_to_authority, closed', order: 'occurred_at', limit: 100 })
@@ -61,6 +63,9 @@ export default function Dashboard() {
     ...licences.rows.filter((l) => soon(l.valid_until)).map((l) => ({ id: l.id, name: l.name, date: l.valid_until })),
     ...leases.rows.filter((l) => soon(l.lease_valid_until)).map((l) => ({ id: l.id, name: `${l.name} (mining lease)`, date: l.lease_valid_until })),
   ]
+  const jumboLevel = Number(settings.rows.find((s) => s.key === 'jumbo_reorder_level')?.value || 0)
+  const jumbo = jumboStock.rows[0]
+  const jumboLow = jumbo?.since && jumboLevel > 0 && Number(jumbo.on_hand) <= jumboLevel
   const stillDown = down.rows.filter((d) => !d.ended_at)
   const lowSpares = spares.rows.filter((i) => i.active && Number(i.reorder_level) > 0 && Number(i.on_hand) <= Number(i.reorder_level))
 
@@ -77,7 +82,7 @@ export default function Dashboard() {
   const medOverdue = medStatus.rows.filter((h) => !h.left_on && h.next_exam_due && h.next_exam_due < new Date().toLocaleDateString('en-CA'))
   const unreported = incidents.rows.filter((i) => ['serious', 'fatal'].includes(i.severity) && !i.reported_to_authority)
   const complianceCount = overdueReturns.length + (medOverdue.length ? 1 : 0) + unreported.length
-  const needs = complianceCount +
+  const needs = complianceCount + (jumboLow ? 1 : 0) +
     stillDown.length + held.rows.length + dueNow.length + lowSpares.length + noPapers.length + permitIssues.length + expiring.length + sync.items.length
 
   return (
@@ -93,6 +98,9 @@ export default function Dashboard() {
         <div className="stat"><div className="label">In stock (powder)</div><div className="value">{fmtKg(finished)}</div><div className="muted">{st?.bags_in_stock ?? 0} bags = {fmtKg(packed)} packed, {fmtKg(Math.max(0, loose || 0))} loose</div></div>
       </div>
 
+      <h2>By mill</h2>
+      <MillCards since={since} />
+
       <h2>Needs attention</h2>
       {needs === 0 && <div className="empty">Nothing needs attention right now.</div>}
       {needs > 0 && (
@@ -103,6 +111,7 @@ export default function Dashboard() {
           {dueNow.slice(0, 8).map((d) => <div key={d.id} className="line"><Badge tone="red">overdue</Badge> {d.asset?.name}: {d.task} <span className="muted">{d.detail}</span></div>)}
           {dueNow.length > 8 && <div className="muted">and {dueNow.length - 8} more under Maintenance</div>}
           {lowSpares.slice(0, 8).map((i) => <div key={i.id} className="line"><Badge tone="amber">reorder</Badge> {i.name} <span className="muted">{fmtNum(i.on_hand)} {i.unit} left</span></div>)}
+          {jumboLow && <div className="line"><Badge tone="amber">reorder</Badge> Empty jumbo bags <span className="muted">{jumbo.on_hand} left</span></div>}
           {overdueReturns.map((i) => <div key={i.id} className="line"><Badge tone="red">return</Badge> {i.title} <span className="muted">was due {fmtDate(i.next_due)} · Compliance › Returns</span></div>)}
           {medOverdue.length > 0 && <div className="line"><Badge tone="red">medical</Badge> {medOverdue.length} worker medical{medOverdue.length > 1 ? 's' : ''} overdue <span className="muted">Compliance › Workers & health</span></div>}
           {unreported.map((i) => <div key={i.id} className="line"><Badge tone="red">incident</Badge> Serious {i.kind.replace('_', ' ')} on {fmtDateTime(i.occurred_at)} not reported to the authority</div>)}

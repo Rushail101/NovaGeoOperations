@@ -28,6 +28,7 @@ const PERMS = {
   lining_inspections: { insert: [A, S, M], update: [A, S, M] },
   batches: { insert: [A, S, O], update: [A, S, O] },
   bags: { insert: [A, S, O], update: [A, S] }, // bags are created through create_bags()
+  jumbo_moves: { insert: [A, S, O], update: [A, S] },
   spare_items: { insert: [A, S, M], update: [A, S, M] },
   spare_moves: { insert: [A, S, M, O], update: [A, S] },
   downtime: { insert: [A, S, O, M], update: [A, S, O, M] },

@@ -1,17 +1,19 @@
 import { useState } from 'react'
 import { supabase } from '../supabase.js'
 import { useAuth } from '../auth.jsx'
-import { useRows, DataPage, fmtDate, fmtDateTime, fmtKg, gradeLabel, certUrl, bagNoFromScan, Badge, toast } from '../lib.jsx'
+import { useRows, DataPage, fmtDate, fmtDateTime, fmtKg, gradeLabel, certUrl, readBagNo, Badge, toast } from '../lib.jsx'
+import { QR } from '../features.js'
+import { findBag } from '../offline.js'
 import { can } from '../perms.js'
 import { printLabels, openPrintWindow } from '../print.js'
 import { buildCoa } from '../coa.js'
 import Batches, { certificate } from './Batches.jsx'
 import Lab from './Lab.jsx'
 
-const BAG_SELECT = 'id, bag_no, weight_kg, bag_type, packed_at, batch_id, batches(batch_no, cert_token, grades(name), grade_meshes(mesh))'
+const BAG_SELECT = 'id, bag_no, weight_kg, bag_type, packed_at, batch_id, batches(batch_no, cert_token, grades(name), grade_meshes(mesh), mills(name))'
 const pouchLabel = (b) => ({
   bag_no: b.bag_no, kind: 'pouch', batch_no: b.batches?.batch_no, grade: gradeLabel(b.batches?.grades, b.batches?.grade_meshes),
-  cert_url: certUrl(b.bag_no, b.batches?.cert_token), packed_on: fmtDate(b.packed_at),
+  mill: b.batches?.mills?.name, cert_url: certUrl(b.bag_no, b.batches?.cert_token), packed_on: fmtDate(b.packed_at),
 })
 
 function PouchForm({ onDone }) {
@@ -19,7 +21,7 @@ function PouchForm({ onDone }) {
   const [lot, setLot] = useState('')
   const [single, setSingle] = useState('')
   const [loc, setLoc] = useState('')
-  const [print, setPrint] = useState(true)
+  const [print, setPrint] = useState(QR)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
 
@@ -43,21 +45,20 @@ function PouchForm({ onDone }) {
   async function forLot() {
     setBusy(true); setErr(null)
     try {
-      const { data, error } = await supabase.from('bags').select(BAG_SELECT).eq('batch_id', lot).neq('status', 'rejected').order('bag_no').limit(2000)
+      const { data, error } = await supabase.from('bags').select(BAG_SELECT).eq('batch_id', lot).neq('status', 'rejected').order('serial_no').order('bag_no').limit(2000)
       if (error) throw error
       await make(data)
     } catch (e) { setErr(e.message) }
     setBusy(false)
   }
   async function forBag() {
-    const no = bagNoFromScan(single)
-    if (!no) return setErr('Type or scan a bag number like NG-261027-0001')
+    const no = readBagNo(single)
+    if (!no) return setErr('Type a bag number like NG(1) 10')
     setBusy(true); setErr(null)
     try {
-      const { data, error } = await supabase.from('bags').select(BAG_SELECT).eq('bag_no', no).maybeSingle()
-      if (error) throw error
-      if (!data) throw new Error('No bag with that number')
-      await make([data])
+      const r = await findBag(no, BAG_SELECT)
+      if (r.error) throw new Error(r.error)
+      await make([r.bag])
       setSingle('')
     } catch (e) { setErr(e.message) }
     setBusy(false)
@@ -66,7 +67,7 @@ function PouchForm({ onDone }) {
   return (
     <div className="card form">
       <strong>Make 1 kg QC pouch records</strong>
-      <p className="muted" style={{ margin: 0 }}>Each pouch gets the same serial number as its bag, and its label carries the same QR, so the lab report you attach to that serial opens from either one. Needs a connection.</p>
+      <p className="muted" style={{ margin: 0 }}>Write the bag's number on its pouch, so the lab report you attach to that number belongs to both. Needs a connection.</p>
       <div className="split">
         <label><span>Lot</span>
           <select value={lot} onChange={(e) => setLot(e.target.value)}>
@@ -76,11 +77,11 @@ function PouchForm({ onDone }) {
         </label>
         <label><span>Where the pouches are kept (optional)</span><input value={loc} onChange={(e) => setLoc(e.target.value)} placeholder="Shelf A, box 3" /></label>
       </div>
-      <label className="check"><input type="checkbox" checked={print} onChange={(e) => setPrint(e.target.checked)} /><span>Print pouch labels now</span></label>
+      {QR && <label className="check"><input type="checkbox" checked={print} onChange={(e) => setPrint(e.target.checked)} /><span>Print pouch labels now</span></label>}
       <div className="row" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
         <button className="btn primary" disabled={!lot || busy} onClick={forLot}>Create for every bag in this lot</button>
         <span className="muted">or one bag:</span>
-        <input style={{ maxWidth: 220 }} placeholder="NG-261027-0001" value={single} onChange={(e) => setSingle(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), forBag())} />
+        <input style={{ maxWidth: 220 }} placeholder="NG(1) 10" value={single} onChange={(e) => setSingle(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && (e.preventDefault(), forBag())} />
         <button className="btn" disabled={busy} onClick={forBag}>Add</button>
       </div>
       {err && <div className="error">{err}</div>}
@@ -92,7 +93,7 @@ const statusTone = { retained: 'green', used: 'grey', discarded: 'red' }
 
 function Pouches() {
   const { role } = useAuth()
-  const reports = useRows('lab_reports', { select: 'id, batch_id, bag_id, status', limit: 5000 })
+  const reports = useRows('lab_reports', { select: 'id, batch_id, bag_id, status', order: 'id', limit: 50000 })
   const [key, setKey] = useState(0)
   const reportState = (r) => {
     const own = reports.rows.filter((x) => x.bag_id === r.bag_id)
@@ -117,7 +118,7 @@ function Pouches() {
           { name: 'status', label: 'Status', type: 'select', required: true, options: ['retained', 'used', 'discarded'].map((v) => ({ value: v, label: v })) },
           { name: 'notes', label: 'Notes', type: 'textarea' },
         ]}
-        rowActions={(r) => (
+        rowActions={(r) => QR && (
           <button className="link" onClick={() => printLabels(null, [pouchLabel({ ...r.bags, bag_no: r.sample_no, batches: r.batches })], { layout: 'sheet' })}>Label</button>
         )}
         columns={[
@@ -146,14 +147,13 @@ function Reports() {
   const b = batches.rows.find((x) => x.id === lot)
 
   async function bagCert() {
-    const no = bagNoFromScan(bagNo)
-    if (!no) return setMsg('Type a bag number like NG-261027-0001')
+    const no = readBagNo(bagNo)
+    if (!no) return setMsg('Type a bag number like NG(1) 10')
     setBusy(true); setMsg(null)
     try {
-      const { data: bag, error } = await supabase.from('bags').select('bag_no, batches(cert_token)').eq('bag_no', no).maybeSingle()
-      if (error) throw error
-      if (!bag) throw new Error('No bag with that number')
-      const { data: c, error: e2 } = await supabase.rpc('public_bag_certificate', { p_bag_no: no, p_token: bag.batches?.cert_token })
+      const { bag, error } = await findBag(no, 'bag_no, batches(cert_token)')
+      if (error) throw new Error(error)
+      const { data: c, error: e2 } = await supabase.rpc('public_bag_certificate', { p_bag_no: bag.bag_no, p_token: bag.batches?.cert_token })
       if (e2) throw e2
       if (!c) throw new Error('No certificate for that bag')
       if (c.held) throw new Error('That bag is in a lot on QC hold')
@@ -186,10 +186,10 @@ function Reports() {
       <div className="card form">
         <strong>Bag certificate</strong>
         <div className="row" style={{ flexWrap: 'wrap', alignItems: 'center' }}>
-          <input style={{ maxWidth: 260 }} placeholder="NG-261027-0001" value={bagNo} onChange={(e) => setBagNo(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && bagCert()} />
+          <input style={{ maxWidth: 260 }} placeholder="NG(1) 10" value={bagNo} onChange={(e) => setBagNo(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && bagCert()} />
           <button className="btn primary" disabled={busy} onClick={bagCert}>Download PDF</button>
         </div>
-        <small className="muted">The same certificate a customer sees when they scan the bag (the bag's own test if there is one, otherwise the lot's). File name carries the lot and bag numbers.</small>
+        <small className="muted">The bag's own test if there is one, otherwise the lot's. File name carries the lot and bag numbers.</small>
         {msg && <div className="error">{msg}</div>}
       </div>
       <div className="card form">

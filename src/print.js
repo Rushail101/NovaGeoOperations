@@ -46,8 +46,9 @@ export async function printLabels(w, bags, { layout = 'sheet', company = 'Nova G
         <div class="co">${esc(company)}</div>
         <div class="no">${esc(b.bag_no)}</div>
         <div>${esc(b.grade || '')}</div>
+        ${b.mill ? `<div class="s">${esc(b.mill)}</div>` : ''}
         ${b.kind === 'pouch' ? '<div><b>QC SAMPLE 1 kg</b></div>' : `<div><b>${kg(b.weight_kg)} kg</b> ${b.bag_type === 'jumbo' ? '(jumbo)' : ''}</div>`}
-        <div class="s">Batch ${esc(b.batch_no || '')}</div>
+        ${b.batch_no && b.batch_no !== b.bag_no ? `<div class="s">Batch ${esc(b.batch_no)}</div>` : ''}
         <div class="s">${esc(b.packed_on || '')}</div>
         ${b.cert_url && b.cert_url !== b.bag_no ? '<div class="s">Scan for lab report</div>' : ''}
       </div>
@@ -67,8 +68,9 @@ export function printDispatchSlip(w, slip) {
   w = w || open('Dispatch slip')
   if (!w) return
   const diff = slip.net - slip.bag_total
+  const lots = slip.bags.some((b) => b.batch_no && b.batch_no !== b.bag_no) // jumbos carry the lot number themselves
   const rows = slip.bags
-    .map((b, i) => `<tr><td>${i + 1}</td><td>${esc(b.bag_no)}</td><td>${esc(b.batch_no)}</td><td class="r">${kg(b.weight_kg)}</td></tr>`)
+    .map((b, i) => `<tr><td>${i + 1}</td><td>${esc(b.bag_no)}</td>${lots ? `<td>${esc(b.batch_no)}</td>` : ''}<td class="r">${kg(b.weight_kg)}</td></tr>`)
     .join('')
   const html = `<!doctype html><html><head><meta charset="utf-8"><title>Dispatch slip ${esc(slip.no)}</title><style>${BASE_CSS}
     @page{size:A4;margin:12mm} body{font-size:11pt} h1{margin:0 0 2px;font-size:18pt} .sub{color:#444;margin-bottom:12px}
@@ -82,7 +84,7 @@ export function printDispatchSlip(w, slip) {
     <tr><td><b>Transporter</b></td><td>${esc(slip.transporter || '')}</td><td><b>LR no.</b></td><td>${esc(slip.lr_no || '')}</td></tr></table>
     <table><tr><th>Gross (kg)</th><th>Tare (kg)</th><th>Net weighed (kg)</th><th>Bags</th><th>Bag total (kg)</th></tr>
     <tr><td>${kg(slip.gross)}</td><td>${kg(slip.tare)}</td><td><b>${kg(slip.net)}</b></td><td>${slip.bags.length}</td><td>${kg(slip.bag_total)}</td></tr></table>
-    ${slip.bags.length ? `<table><tr><th>#</th><th>Bag no.</th><th>Batch</th><th class="r">Weight (kg)</th></tr>${rows}</table>
+    ${slip.bags.length ? `<table><tr><th>#</th><th>Bag no.</th>${lots ? '<th>Batch</th>' : ''}<th class="r">Weight (kg)</th></tr>${rows}</table>
     <div>Difference (net weighed minus bag total): <b>${kg(diff)} kg</b></div>` : ''}
     ${slip.notes ? `<p>Notes: ${esc(slip.notes)}</p>` : ''}
     <div class="sig"><div>Prepared by</div><div>Driver</div><div>Received by</div></div>

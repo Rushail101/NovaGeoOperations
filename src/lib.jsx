@@ -35,12 +35,23 @@ export function useRows(table, { select = '*', order, asc = false, limit = 500, 
   const [st, setSt] = useState({ rows: [], loading: true, error: null, stale: false })
 
   const reload = useCallback(async () => {
-    let q = supabase.from(table).select(select).limit(limit)
-    if (eq) q = q.eq(eq[0], eq[1])
-    if (range?.from) q = q.gte(range.field, range.from)
-    if (range?.to) q = q.lte(range.field, range.to)
-    if (order) q = q.order(order, { ascending: asc })
-    const { data, error } = await q
+    const build = () => {
+      let q = supabase.from(table).select(select)
+      if (eq) q = q.eq(eq[0], eq[1])
+      if (range?.from) q = q.gte(range.field, range.from)
+      if (range?.to) q = q.lte(range.field, range.to)
+      if (order) q = q.order(order, { ascending: asc })
+      return q
+    }
+    // The server hands out at most 1,000 rows at a time, so longer lists are read page by page
+    let data = [], error = null
+    while (data.length < limit) {
+      const size = Math.min(1000, limit - data.length)
+      const r = await build().range(data.length, data.length + size - 1)
+      if (r.error) { error = r.error; break }
+      data = data.concat(r.data || [])
+      if ((r.data || []).length < size) break
+    }
     noteNetwork(error)
     if (!error) {
       setSt({ rows: data || [], loading: false, error: null, stale: false })
@@ -240,6 +251,7 @@ export function DataPage({
       if (offline) {
         const res = await saveInsert(table, payload, offlineLabel ? offlineLabel(payload) : `${title}: new entry`)
         if (res.queued) toast('No connection. Saved on this device and will be sent automatically.')
+        else if (afterSave) await afterSave(res.row)
       } else {
         const res = await supabase.from(table).insert(payload).select().single()
         if (res.error) throw isNetworkError(res.error) ? new Error('No connection. This needs the internet.') : res.error

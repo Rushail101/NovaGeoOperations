@@ -1,5 +1,5 @@
 // Which maintenance tasks are due. Shared by the app, the reports and the alert script (no JSX here).
-export function computeDue(schedules, assets, hours) {
+export function computeDue(schedules, assets, hours, now = new Date()) {
   const assetMap = Object.fromEntries(assets.map((a) => [a.id, a]))
   const hrs = Object.fromEntries(hours.map((h) => [h.mill_id, Number(h.total_hours)]))
   return schedules.map((s) => {
@@ -12,7 +12,7 @@ export function computeDue(schedules, assets, hours) {
       return { ...s, asset: a, mill_hours: mh, state: 'unset', detail: 'enter the date it was last done', next_due: null }
     }
     if (s.every_days && s.last_done_at) {
-      const days = (Date.now() - new Date(s.last_done_at).getTime()) / 86400000
+      const days = (now.getTime() - new Date(s.last_done_at).getTime()) / 86400000
       const left = s.every_days - days
       detail.push(left >= 0 ? `${Math.ceil(left)} d left` : `${Math.ceil(-left)} d overdue`)
       if (left < 0) state = 'due'

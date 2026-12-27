@@ -10,7 +10,7 @@ export default function Orders() {
   const grades = useRows('grades', { order: 'name', asc: true })
   const meshes = useMeshes()
   const progress = useRows('order_progress')
-  const stock = useRows('bags', { select: 'weight_kg, batches(grade_id, mesh_id, qc_hold)', eq: ['status', 'in_stock'], limit: 5000 })
+  const stock = useRows('bags', { select: 'id, weight_kg, batches(grade_id, mesh_id, qc_hold)', eq: ['status', 'in_stock'], order: 'id', limit: 50000 })
   const pend = Object.fromEntries(progress.rows.map((p) => [p.id, p]))
   const stockByGrade = {}
   const stockByMesh = {}

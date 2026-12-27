@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { supabase } from '../supabase.js'
 import { useAuth } from '../auth.jsx'
-import { useRows, fmtKg, fmtDateTime, gradeLabel, bagNoFromScan, Modal, Form, toast, Badge } from '../lib.jsx'
+import { useRows, fmtKg, fmtDateTime, gradeLabel, readBagNo, Modal, Form, toast, Badge } from '../lib.jsx'
 import { printDispatchSlip } from '../print.js'
 import { OutboxList } from '../Outbox.jsx'
-import { callRpc, lookupBag, indexRemoveBags, uuid, useOnline } from '../offline.js'
+import { callRpc, lookupBag, stockNumbers, indexRemoveBags, uuid, useOnline } from '../offline.js'
 import { checkSpec, effectiveSpec } from '../spec.js'
+import { QR } from '../features.js'
 import Scanner from '../Scanner.jsx'
 import { PhotoLink } from '../PhotoField.jsx'
 import { AttachFiles } from '../Papers.jsx'
@@ -48,6 +49,8 @@ export default function Dispatch() {
   const [bags, setBags] = useState([])
   const [input, setInput] = useState('')
   const [cam, setCam] = useState(false)
+  const [inStock, setInStock] = useState([])
+  useEffect(() => { stockNumbers().then(setInStock) }, [bags])
   const [msg, setMsg] = useState(null) // {tone, text}
   const [f, setF] = useState(EMPTY)
   const [busy, setBusy] = useState(false)
@@ -67,12 +70,13 @@ export default function Dispatch() {
   const check = (b) => (spec ? checkSpec(b.batches, spec) : null)
 
   async function addBag(raw) {
-    const no = bagNoFromScan(raw)
-    if (!no) return
-    setInput('')
-    if (bags.some((b) => b.bag_no === no)) return setMsg({ tone: 'warn', text: `${no} is already on this load` })
-    const { bag, error, local } = await lookupBag(no)
+    const typed = readBagNo(raw)
+    if (!typed) return
+    const { bag, error, local } = await lookupBag(typed)
     if (error) return setMsg({ tone: 'error', text: error })
+    setInput('')
+    const no = bag.bag_no
+    if (bags.some((b) => b.bag_no === no)) return setMsg({ tone: 'warn', text: `${no} is already on this load` })
     if (bag.status !== 'in_stock') return setMsg({ tone: 'error', text: `${no} is ${bag.status.replace('_', ' ')}, cannot be dispatched` })
     if (bag.batches?.qc_hold) return setMsg({ tone: 'error', text: `${no} is in batch ${bag.batches.batch_no}, which is on QC hold${bag.batches.hold_reason ? ': ' + bag.batches.hold_reason : ''}` })
     setBags((p) => [...p, bag])
@@ -132,7 +136,7 @@ export default function Dispatch() {
   }
 
   async function reprint(w) {
-    const { data, error } = await supabase.from('bags').select('bag_no, weight_kg, batches(batch_no)').eq('dispatch_weighment_id', w.id).order('bag_no')
+    const { data, error } = await supabase.from('bags').select('bag_no, serial_no, weight_kg, batches(batch_no)').eq('dispatch_weighment_id', w.id).order('serial_no').order('bag_no')
     if (error) return alert('Could not load the bags. This needs a connection.')
     printDispatchSlip(null, {
       no: 'D-' + w.id.slice(0, 8).toUpperCase(), date: fmtDateTime(w.weighed_at), company: 'Nova Geo Resources',
@@ -146,7 +150,7 @@ export default function Dispatch() {
   return (
     <section>
       <div className="head"><h2>Outbound shipments</h2></div>
-      {!online && <div className="notice">No connection. Scanning uses the bag list saved on this device. The dispatch is sent automatically when the signal returns.</div>}
+      {!online && <div className="notice">No connection. Bag numbers are checked against the bag list saved on this device. The dispatch is sent automatically when the signal returns.</div>}
       <OutboxList filter={(i) => ['dispatch_bags', 'set_dispatch_docs'].includes(i.fn)} title="Dispatches saved offline, waiting to send" />
 
       {done && (
@@ -178,11 +182,12 @@ export default function Dispatch() {
         <div>
           <span className="muted">Bags on this load</span>
           <div className="row" style={{ flexWrap: 'wrap', marginTop: 4 }}>
-            <input style={{ maxWidth: 260 }} placeholder="Type or scan bag no., press Enter" value={input}
+            <input style={{ maxWidth: 260 }} placeholder="Bag no., like NG(1) 10" list="stock-nos" value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addBag(input) } }} />
             <button type="button" className="btn" onClick={() => addBag(input)}>Add</button>
-            <button type="button" className="btn" onClick={() => setCam(!cam)}>{cam ? 'Close camera' : 'Scan with camera'}</button>
+            <datalist id="stock-nos">{inStock.filter((x) => !bags.some((b) => b.bag_no === x)).map((x) => <option key={x} value={x} />)}</datalist>
+            {QR && <button type="button" className="btn" onClick={() => setCam(!cam)}>{cam ? 'Close camera' : 'Scan with camera'}</button>}
           </div>
           {cam && <div style={{ marginTop: 8 }}><Scanner onScan={addBag} onClose={() => setCam(false)} /></div>}
           {msg && <div className={msg.tone === 'error' ? 'error' : msg.tone}>{msg.text}</div>}

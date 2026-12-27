@@ -10,6 +10,8 @@ const SETTING_LABELS = {
   permit_variance_pct: 'Flag an inbound load when its net weight differs from the permit quantity by more than (%)',
   washing_tracked_from: 'Mill feed comes from the washed heap from this date (YYYY-MM-DD); before it, straight from the raw yard',
   mineral_state: 'State whose Mineral Dealer rules apply (shown on the mineral account)',
+  bag_number_restart: 'When jumbo bag numbers start again from 1: never, daily, monthly or yearly (1 April)',
+  jumbo_reorder_level: 'Warn when empty jumbo bags fall to this number (0 = no warning)',
   mdl_no: 'Mineral Dealer Licence number (printed on the mineral account)',
 }
 
@@ -19,12 +21,14 @@ function build({ grades }) {
       table: 'mills',
       columns: [
         { label: 'Name', key: 'name' },
+        { label: 'Number', render: (r) => r.mill_no ?? '-' },
         { label: 'Lining', key: 'lining_type' },
         { label: 'Min safe lining (mm)', render: (r) => r.min_safe_thickness_mm ?? '-' },
         { label: 'Active', render: (r) => (r.active ? 'Yes' : 'No') },
       ],
       fields: [
         { name: 'name', label: 'Name', required: true },
+        { name: 'mill_no', label: 'Mill number, shown in brackets in the bag number: NG(1)', type: 'number', required: true },
         { name: 'lining_type', label: 'Lining type' },
         { name: 'min_safe_thickness_mm', label: 'Minimum safe lining thickness (mm) - used to project relining date', type: 'number' },
         { name: 'active', label: 'Active', type: 'checkbox' },

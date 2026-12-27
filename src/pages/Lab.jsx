@@ -22,7 +22,7 @@ async function reportPdf(r, user) {
 export default function Lab() {
   const { role, name } = useAuth()
   const batches = useRows('batches', { select: 'id, batch_no, grades(name), grade_meshes(mesh)', order: 'created_at', limit: 300 })
-  const bagRows = useRows('bags', { select: 'id, bag_no, batch_id', order: 'bag_no', asc: true, limit: 5000 })
+  const bagRows = useRows('bags', { select: 'id, bag_no, batch_id', order: 'id', limit: 50000 })
   const bagsOf = useMemo(() => {
     const m = {}
     for (const b of bagRows.rows) (m[b.batch_id] ||= []).push({ value: b.id, label: b.bag_no })
@@ -31,7 +31,7 @@ export default function Lab() {
 
   const fields = [
     { name: 'batch_id', label: 'Lot / batch tested', type: 'select', required: true, options: batches.rows.map((b) => ({ value: b.id, label: `${b.batch_no} - ${gradeLabel(b.grades, b.grade_meshes)}` })) },
-    { name: 'bag_id', label: 'Bag serial no. (leave empty to test the whole lot)', type: 'select', optionsFor: (v) => bagsOf[v.batch_id] || [], hint: 'Pick a bag if this result is for that one bag; it is then shown on that bag\'s QR page.' },
+    { name: 'bag_id', label: 'Bag serial no. (leave empty to test the whole lot)', type: 'select', optionsFor: (v) => bagsOf[v.batch_id] || [], hint: 'Pick a bag if this result is for that one bag; it is then used on that bag\'s certificate.' },
     { name: 'tested_on', label: 'Test date', type: 'date', required: true },
     { name: 'sampled_at', label: 'Sample taken at', type: 'datetime-local' },
     { name: 'sample_ref', label: 'Sample reference' },
@@ -75,7 +75,7 @@ export default function Lab() {
       offlineLabel={(p) => `Lab report: ${p.lab_name || ''}`}
       defaults={{ tested_on: todayIso(), lab_name: 'Nova Geo in-house lab', tested_by: name }}
       fields={fields}
-      extra={<p className="muted">Enter the results of each test, or upload a report from an outside lab. A supervisor approves it; a whole-lot report fills the lot's lab values, a bag report shows on that bag's QR page. Either can be printed as a Certificate of Analysis. Approved reports are locked.</p>}
+      extra={<p className="muted">Enter the results of each test, or upload a report from an outside lab. A supervisor approves it; a whole-lot report fills the lot's lab values, a bag report goes on that bag's certificate. Either can be printed as a Certificate of Analysis. Approved reports are locked.</p>}
       rowActions={(r, reload) => (
         <>
           <button className="link" onClick={() => reportPdf(r, name)}>Report PDF</button>

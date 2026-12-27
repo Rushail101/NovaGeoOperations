@@ -2,12 +2,17 @@ import { useEffect, useState } from 'react'
 import { supabase } from '../supabase.js'
 import { useAuth } from '../auth.jsx'
 import { canPack, can } from '../perms.js'
-import { useRows, fmtKg, fmtDate, fmtDateTime, gradeLabel, certUrl, bagNoFromScan, Badge } from '../lib.jsx'
-import { openPrintWindow, printLabels } from '../print.js'
+import { useRows, fmtKg, fmtDate, fmtDateTime, gradeLabel, certUrl, readBagNo, todayIso, Badge } from '../lib.jsx'
+import { printLabels } from '../print.js'
 import { OutboxList } from '../Outbox.jsx'
-import { enqueue, takeBagNumbers, indexAddBags, ensureBagBlock, bagNumbersLeft, isOnline, noteNetwork, isNetworkError } from '../offline.js'
+import { callRpc, uuid, findBag, nextJumboNo, indexAddBags, refreshBagIndex } from '../offline.js'
+import { QR } from '../features.js'
+import { useMeshes } from '../meshes.js'
 import { toast } from '../lib.jsx'
 import Scanner from '../Scanner.jsx'
+import { useMillFilter } from '../Mills.jsx'
+import { jumboNo } from '../fmt.js'
+import EmptyJumbos from './EmptyJumbos.jsx'
 
 const tone = { in_stock: 'green', dispatched: 'grey', rejected: 'red' }
 
@@ -17,57 +22,66 @@ const labelOf = (b) => ({
   weight_kg: b.weight_kg,
   batch_no: b.batches?.batch_no,
   grade: gradeLabel(b.batches?.grades, b.batches?.grade_meshes),
+  mill: b.batches?.mills?.name,
   cert_url: certUrl(b.bag_no, b.batches?.cert_token),
   packed_on: fmtDate(b.packed_at),
 })
 
 function PackForm({ onDone }) {
-  const batches = useRows('batches', {
-    select: 'id, batch_no, cert_token, grade_id, mesh_id, qc_hold, sio2_pct, fe2o3_pct, moisture_pct, whiteness_pct, grades(name), grade_meshes(mesh)',
-    order: 'created_at',
-    limit: 100,
-  })
-  const [v, setV] = useState({ batch: '', type: 'bag', weight: '25', count: '10', each: false, list: '', print: true, layout: 'sheet' })
+  const mills = useRows('mills', { order: 'name', asc: true })
+  const grades = useRows('grades', { order: 'name', asc: true })
+  const meshes = useMeshes()
+  const settings = useRows('plant_settings')
+  const restart = (settings.rows.find((x) => x.key === 'bag_number_restart')?.value || 'never').trim().toLowerCase()
+  const [v, setV] = useState({ mill: '', grade: '', mesh: '', date: todayIso(), first: '', list: '' })
+  const [known, setKnown] = useState(undefined) // next number: undefined = not looked up, null = none yet
+  const [saved, setSaved] = useState(0)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState(null)
-  const [left, setLeft] = useState(null)
   const set = (k, x) => setV((p) => ({ ...p, [k]: x }))
-  useEffect(() => { bagNumbersLeft().then(setLeft) }, [busy])
+  const mill = mills.rows.find((m) => m.id === v.mill)
+  const sizes = meshes.rows.filter((m) => m.grade_id === v.grade && m.active)
 
-  const each = v.each || v.type === 'jumbo'
-  const parsed = each ? v.list.split(/[\s,;]+/).filter(Boolean).map(Number) : []
-  const weights = each ? parsed : Array.from({ length: Number(v.count) || 0 }, () => Number(v.weight))
-  const badList = each && (parsed.length === 0 || parsed.some((x) => !(x > 0)))
+  useEffect(() => {
+    if (!v.mill || !v.date) return
+    let live = true
+    nextJumboNo(v.mill, v.date, restart !== 'never')
+      .then((n) => { if (live) { setKnown(n); set('first', n == null ? '' : String(n)) } })
+      .catch((e) => live && setErr(e.message))
+    return () => { live = false }
+  }, [v.mill, v.date, restart, saved])
+
+  const weights = v.list.split(/[\s,;]+/).filter(Boolean).map(Number)
+  const first = Number(v.first)
+  const okFirst = Number.isInteger(first) && first > 0
+  const nos = mill?.mill_no && v.date && okFirst ? weights.map((_, i) => jumboNo(v.date, mill.mill_no, first + i)) : []
 
   async function submit(e) {
     e.preventDefault()
     setErr(null)
-    if (badList || !weights.length) return setErr('Enter the weight of each bag, separated by spaces, commas or new lines.')
-    if (weights.length > 500) return setErr('At most 500 bags at a time.')
+    if (!mill?.mill_no) return setErr('This mill has no number yet. Add it under Masters > Mills.')
+    if (!okFirst) return setErr('Enter the number of the first bag.')
+    if (!weights.length || weights.some((x) => !(x > 0))) return setErr('Enter the weight of each bag, separated by spaces, commas or new lines.')
+    if (weights.length > 200) return setErr('At most 200 bags at a time.')
+    if (known != null && first > known && !confirm(`The next number is ${known}. Skip to ${first}?`)) return
     setBusy(true)
-    const w = v.print ? openPrintWindow('Bag labels') : null
-    const batch = batches.rows.find((x) => x.id === v.batch)
+    const ids = weights.map(uuid)
+    const tokens = weights.map(() => uuid().replace(/-/g, '').slice(0, 12))
     try {
-      let made = null
-      if (isOnline()) {
-        const { data, error } = await supabase.rpc('create_bags_weights', { p_batch: v.batch, p_type: v.type, p_weights: weights })
-        noteNetwork(error)
-        if (error && !isNetworkError(error)) throw error
-        if (!error) made = data
+      const r = await callRpc('create_jumbos', { p_mill: v.mill, p_grade: v.grade, p_mesh: v.mesh || null, p_date: v.date, p_first: first, p_weights: weights, p_ids: ids, p_tokens: tokens },
+        `Jumbo bags ${nos[0]}${nos.length > 1 ? ` to ${first + nos.length - 1}` : ''}`, { bagNos: nos })
+      if (r.queued) {
+        const batch = { grade_id: v.grade, mesh_id: v.mesh || null, qc_hold: false, grades: grades.rows.find((g) => g.id === v.grade), grade_meshes: sizes.find((m) => m.id === v.mesh) }
+        await indexAddBags(nos.map((no, i) => ({ id: ids[i], bag_no: no, bag_type: 'jumbo', weight_kg: weights[i], status: 'in_stock', packed_at: new Date().toISOString(), batches: { ...batch, batch_no: no } })))
+        toast('No connection. Bags saved on this device and will be sent when online.')
+      } else {
+        toast(`Saved ${nos.length} bag${nos.length > 1 ? 's' : ''}: ${nos[0]}${nos.length > 1 ? ` to ${first + nos.length - 1}` : ''}`)
+        refreshBagIndex()
       }
-      if (!made) {
-        // no signal: use bag numbers reserved on this device and send them later
-        const nos = await takeBagNumbers(weights.length)
-        made = weights.map((wt, i) => ({ id: nos[i], bag_no: nos[i], bag_type: v.type, weight_kg: wt, batch_id: v.batch, status: 'in_stock', packed_at: new Date().toISOString(), batches: batch }))
-        await enqueue({ kind: 'rpc', fn: 'create_bags_numbered', args: { p_batch: v.batch, p_type: v.type, p_weights: weights, p_bag_nos: nos }, label: `Packed ${nos.length} ${v.type} bags (${nos[0]} to ${nos[nos.length - 1]}) from ${batch?.batch_no}` })
-        await indexAddBags(made)
-        toast('No connection. Bags saved on this device and numbered; they will be sent when online.')
-      }
-      if (w) await printLabels(w, made.map((x) => labelOf({ ...x, batches: batch })), { layout: v.layout })
-      ensureBagBlock()
+      set('list', '')
+      setSaved((n) => n + 1)
       onDone()
     } catch (ex) {
-      w?.close()
       setErr(ex.message)
     }
     setBusy(false)
@@ -75,41 +89,38 @@ function PackForm({ onDone }) {
 
   return (
     <form className="card form" onSubmit={submit}>
-      <strong>Pack bags (numbers are generated automatically)</strong>
+      <strong>Add filled jumbo bags</strong>
       <div className="split">
-        <label><span>Batch</span>
-          <select required value={v.batch} onChange={(e) => set('batch', e.target.value)}>
+        <label><span>Mill</span>
+          <select required value={v.mill} onChange={(e) => { setKnown(undefined); setV((p) => ({ ...p, mill: e.target.value, first: '' })) }}>
             <option value="">-</option>
-            {batches.rows.map((b) => <option key={b.id} value={b.id}>{b.batch_no} - {gradeLabel(b.grades, b.grade_meshes)}{b.qc_hold ? ' (on hold)' : ''}</option>)}
+            {mills.rows.filter((m) => m.active !== false).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
           </select>
         </label>
-        <label><span>Type</span>
-          <select value={v.type} onChange={(e) => set('type', e.target.value)}>
-            <option value="bag">Bag</option><option value="jumbo">Jumbo bag</option>
+        <label><span>Production date</span><input type="date" required max={todayIso()} value={v.date} onChange={(e) => set('date', e.target.value)} /></label>
+        <label><span>Grade</span>
+          <select required value={v.grade} onChange={(e) => setV((p) => ({ ...p, grade: e.target.value, mesh: '' }))}>
+            <option value="">-</option>
+            {grades.rows.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
           </select>
         </label>
-        {!each && <label><span>Weight per bag (kg)</span><input type="number" step="any" required value={v.weight} onChange={(e) => set('weight', e.target.value)} /></label>}
-        {!each && <label><span>How many bags</span><input type="number" min="1" max="500" required value={v.count} onChange={(e) => set('count', e.target.value)} /></label>}
-      </div>
-      {v.type === 'bag' && <label className="check"><input type="checkbox" checked={v.each} onChange={(e) => set('each', e.target.checked)} /><span>Weigh each bag separately</span></label>}
-      {each && (
-        <label><span>Actual weight of each bag (kg): one per bag, separated by spaces, commas or new lines</span>
-          <textarea rows={3} value={v.list} onChange={(e) => set('list', e.target.value)} placeholder="1002 998.5 1011" />
-          <small className="muted">{parsed.length} bags, {parsed.reduce((a, x) => a + (x || 0), 0).toLocaleString('en-IN')} kg</small>
+        {sizes.length > 0 && <label><span>Mesh size</span>
+          <select required value={v.mesh} onChange={(e) => set('mesh', e.target.value)}>
+            <option value="">-</option>
+            {sizes.map((m) => <option key={m.id} value={m.id}>{m.mesh}</option>)}
+          </select>
+        </label>}
+        <label><span>First bag number</span><input type="number" min="1" step="1" required value={v.first} onChange={(e) => set('first', e.target.value)} />
+          {v.mill && known === null && <small className="muted">First time for this mill: type the number written on the first bag you are adding. After that it counts by itself.</small>}
         </label>
-      )}
-      <div className="row" style={{ alignItems: 'center', flexWrap: 'wrap' }}>
-        <label className="check"><input type="checkbox" checked={v.print} onChange={(e) => set('print', e.target.checked)} /><span>Print QR labels now</span></label>
-        <select style={{ width: 'auto' }} value={v.layout} onChange={(e) => set('layout', e.target.value)}>
-          <option value="sheet">A4 sheet (3 columns)</option>
-          <option value="label">Label printer (70 x 50 mm)</option>
-        </select>
       </div>
+      <label><span>Weight of each bag (kg), in number order: separated by spaces, commas or new lines</span>
+        <textarea rows={3} value={v.list} onChange={(e) => set('list', e.target.value)} placeholder="1002 998.5 1011" />
+        <small className="muted">{weights.length} bags, {weights.reduce((a, x) => a + (x || 0), 0).toLocaleString('en-IN')} kg</small>
+      </label>
+      {nos.length > 0 && <div className="muted">Write on the bags: <strong>{nos[0]}</strong>{nos.length > 1 && <> to <strong>{nos[nos.length - 1]}</strong></>}</div>}
       {err && <div className="error">{err}</div>}
-      <div className="row" style={{ alignItems: 'center' }}>
-        <button className="btn primary" disabled={busy || !v.batch}>{busy ? 'Creating...' : `Create ${weights.length || ''} bags`}</button>
-        {left != null && <span className="muted">{left} bag numbers ready for offline use</span>}
-      </div>
+      <div className="row"><button className="btn primary" disabled={busy || !v.mill}>{busy ? 'Saving...' : `Save ${weights.length || ''} bag${weights.length === 1 ? '' : 's'}`}</button></div>
     </form>
   )
 }
@@ -121,27 +132,22 @@ function Trace() {
   const [msg, setMsg] = useState(null)
 
   async function find(n) {
-    const bagNo = bagNoFromScan(n ?? no)
+    const bagNo = readBagNo(n ?? no)
     if (!bagNo) return
     setNo(bagNo)
     setMsg(null)
-    const { data, error } = await supabase
-      .from('bags')
-      .select('*, batches(*, grades(name), grade_meshes(mesh), mills(name)), orders(order_no, customers(name)), weighments(vehicle_no, weighed_at, net_kg)')
-      .eq('bag_no', bagNo)
-      .maybeSingle()
-    if (error) return setMsg(error.message)
-    if (!data) return setMsg('No bag with that number')
-    setRes(data)
+    const r = await findBag(bagNo, '*, batches(*, grades(name), grade_meshes(mesh), mills(name)), orders(order_no, customers(name)), weighments(vehicle_no, weighed_at, net_kg)')
+    setRes(r.bag || null)
+    if (r.error) setMsg(r.error)
   }
 
   return (
     <div className="card">
       <strong>Trace a bag</strong>
       <div className="row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
-        <input style={{ maxWidth: 260 }} placeholder="NG-261027-0001" value={no} onChange={(e) => setNo(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && find()} />
+        <input style={{ maxWidth: 260 }} placeholder="NG(1) 10" value={no} onChange={(e) => setNo(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && find()} />
         <button className="btn" onClick={() => find()}>Find</button>
-        <button className="btn" onClick={() => setCam(!cam)}>{cam ? 'Close camera' : 'Scan QR'}</button>
+        {QR && <button className="btn" onClick={() => setCam(!cam)}>{cam ? 'Close camera' : 'Scan QR'}</button>}
       </div>
       {cam && <div style={{ marginTop: 8 }}><Scanner onScan={(t) => { find(t); setCam(false) }} onClose={() => setCam(false)} /></div>}
       {msg && <div className="error">{msg}</div>}
@@ -149,7 +155,7 @@ function Trace() {
         <div style={{ marginTop: 10 }}>
           <div><strong>{res.bag_no}</strong> <Badge tone={tone[res.status]}>{res.status.replace('_', ' ')}</Badge> {res.bag_type} - {fmtKg(res.weight_kg)}, packed {fmtDateTime(res.packed_at)}</div>
           <div className="muted">
-            Batch {res.batches?.batch_no} | {gradeLabel(res.batches?.grades, res.batches?.grade_meshes)} | {res.batches?.mills?.name} | produced {fmtDate(res.batches?.produced_on)}
+            {res.batches?.batch_no !== res.bag_no && <>Batch {res.batches?.batch_no} | </>}{gradeLabel(res.batches?.grades, res.batches?.grade_meshes)} | {res.batches?.mills?.name} | produced {fmtDate(res.batches?.produced_on)}
             {res.batches?.inbound_lot_no ? ` | quartz lot ${res.batches.inbound_lot_no}` : ''}
           </div>
           <div className="muted">
@@ -173,9 +179,13 @@ function BagStock() {
   }, [])
   const bulk = st ? Number(st.dispatched_kg) - Number(st.dispatched_bags_kg) : 0
   const loose = st ? Number(st.produced_kg) - Number(st.packed_kg) - bulk : null
+  const mills = useRows('mill_stock', { order: 'name', asc: true })
   return (
     <div className="stats">
-      <div className="stat"><div className="label">Bags in stock</div><div className="value">{st?.bags_in_stock ?? '-'}</div><div className="muted">{fmtKg(st?.packed_in_stock_kg)}</div></div>
+      {mills.rows.map((m) => (
+        <div className="stat" key={m.mill_id}><div className="label">{m.name}: filled jumbos in stock</div><div className="value">{m.jumbo_in_stock}</div><div className="muted">{fmtKg(m.jumbo_in_stock_kg)}</div></div>
+      ))}
+      <div className="stat"><div className="label">All bags in stock</div><div className="value">{st?.bags_in_stock ?? '-'}</div><div className="muted">{fmtKg(st?.packed_in_stock_kg)}</div></div>
       <div className="stat"><div className="label">Bags shipped out</div><div className="value">{out ?? '-'}</div><div className="muted">{fmtKg(st?.dispatched_bags_kg)}</div></div>
       <div className="stat"><div className="label">Powder not yet packed</div><div className="value">{fmtKg(loose)}</div><div className="muted">goes down as bags are made</div></div>
     </div>
@@ -183,18 +193,34 @@ function BagStock() {
 }
 
 export default function Bags() {
+  const [tab, setTab] = useState('Filled bags')
+  return (
+    <div>
+      <div className="tabs">
+        {['Filled bags', 'Empty jumbo bags'].map((k) => <button key={k} className={tab === k ? 'on' : ''} onClick={() => setTab(k)}>{k}</button>)}
+      </div>
+      {tab === 'Filled bags' ? <FilledBags /> : <EmptyJumbos />}
+    </div>
+  )
+}
+
+function FilledBags() {
+  const [mill, millTabs] = useMillFilter()
   const { role } = useAuth()
   const { rows, loading, error, reload } = useRows('bags', {
-    select: '*, batches(batch_no, cert_token, grades(name), grade_meshes(mesh)), orders(order_no), packer:profiles!packed_by(full_name, username)',
+    select: '*, batches!inner(batch_no, cert_token, mill_id, grades(name), grade_meshes(mesh), mills(name)), orders(order_no), packer:profiles!packed_by(full_name, username)',
     order: 'packed_at',
     limit: 500,
+    eq: mill ? ['batches.mill_id', mill] : undefined,
   })
   const [status, setStatus] = useState('in_stock')
   const [q, setQ] = useState('')
   const [sel, setSel] = useState({})
   const [layout, setLayout] = useState('sheet')
 
-  const shown = rows.filter(
+  // newest first; bags saved together share a time, so the number decides
+  const sorted = [...rows].sort((a, b) => String(b.packed_at).localeCompare(String(a.packed_at)) || (b.serial_no || 0) - (a.serial_no || 0))
+  const shown = sorted.filter(
     (b) =>
       (!status || b.status === status) &&
       (!q || (b.bag_no + ' ' + (b.batches?.batch_no || '')).toLowerCase().includes(q.toLowerCase()))
@@ -214,18 +240,19 @@ export default function Bags() {
       <div className="head"><h2>Bags</h2></div>
       <BagStock />
       {canPack(role) && <PackForm onDone={reload} />}
-      <OutboxList filter={(i) => i.fn === 'create_bags_numbered'} title="Bags packed offline, waiting to send" />
+      <OutboxList filter={(i) => ['create_jumbos', 'create_bags_numbered'].includes(i.fn)} title="Bags saved offline, waiting to send" />
       <Trace />
+      {millTabs}
       <div className="row" style={{ flexWrap: 'wrap', margin: '10px 0', alignItems: 'center' }}>
         <div className="tabs">
           {[['in_stock', 'In stock'], ['dispatched', 'Dispatched'], ['rejected', 'Rejected'], ['', 'All']].map(([v, l]) => (
             <button key={v} className={status === v ? 'on' : ''} onClick={() => setStatus(v)}>{l}</button>
           ))}
         </div>
-        <input style={{ maxWidth: 220 }} placeholder="Search bag or batch no." value={q} onChange={(e) => setQ(e.target.value)} />
+        <input style={{ maxWidth: 220 }} placeholder="Search bag number" value={q} onChange={(e) => setQ(e.target.value)} />
       </div>
       <p className="muted">{shown.length} bags, {fmtKg(total)}</p>
-      {chosen.length > 0 && (
+      {QR && chosen.length > 0 && (
         <div className="row" style={{ marginBottom: 8, alignItems: 'center' }}>
           <select style={{ width: 'auto' }} value={layout} onChange={(e) => setLayout(e.target.value)}>
             <option value="sheet">A4 sheet</option><option value="label">70 x 50 mm label</option>
@@ -238,17 +265,16 @@ export default function Bags() {
         <div className="tablewrap">
           <table className="stack">
             <thead><tr>
-              <th><input type="checkbox" onChange={(e) => setSel(Object.fromEntries(shown.map((b) => [b.id, e.target.checked])))} /></th>
-              <th>Bag no.</th><th>Type</th><th>Weight</th><th>Batch</th><th>Grade</th><th>Packed</th><th>By</th><th>Status</th><th>Order</th><th />
+              {QR && <th><input type="checkbox" onChange={(e) => setSel(Object.fromEntries(shown.map((b) => [b.id, e.target.checked])))} /></th>}
+              <th>Bag no.</th><th>Mill</th><th>Weight</th><th>Grade</th><th>Packed</th><th>By</th><th>Status</th><th>Order</th><th />
             </tr></thead>
             <tbody>
               {shown.map((b) => (
                 <tr key={b.id}>
-                  <td data-label=""><input type="checkbox" checked={!!sel[b.id]} onChange={(e) => setSel({ ...sel, [b.id]: e.target.checked })} /></td>
+                  {QR && <td data-label=""><input type="checkbox" checked={!!sel[b.id]} onChange={(e) => setSel({ ...sel, [b.id]: e.target.checked })} /></td>}
                   <td data-label="Bag no."><strong>{b.bag_no}</strong></td>
-                  <td data-label="Type">{b.bag_type}</td>
+                  <td data-label="Mill">{b.batches?.mills?.name || '-'}</td>
                   <td data-label="Weight">{fmtKg(b.weight_kg)}</td>
-                  <td data-label="Batch">{b.batches?.batch_no}</td>
                   <td data-label="Grade">{gradeLabel(b.batches?.grades, b.batches?.grade_meshes)}</td>
                   <td data-label="Packed">{fmtDateTime(b.packed_at)}</td>
                   <td data-label="By">{b.packer?.full_name || b.packer?.username || '-'}</td>

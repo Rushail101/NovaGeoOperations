@@ -17,7 +17,7 @@ export function buildAlerts(d, now = new Date()) {
   const today = istDate(now)
   const mills = Object.fromEntries((d.mills || []).map((m) => [m.id, m.name]))
 
-  for (const s of computeDue(d.schedules || [], d.assets || [], d.hours || [])) {
+  for (const s of computeDue(d.schedules || [], d.assets || [], d.hours || [], now)) {
     if (s.state === 'due') out.push({ key: `maint:${s.id}:${s.last_done_at || 'never'}`, text: `Maintenance overdue: ${s.asset?.name ?? 'asset'} - ${s.task} (${s.detail})` })
   }
   for (const o of d.orders || []) {
@@ -29,6 +29,9 @@ export function buildAlerts(d, now = new Date()) {
     if (i.active && Number(i.reorder_level) > 0 && Number(i.on_hand) <= Number(i.reorder_level))
       out.push({ key: `spare:${i.id}:${week}`, text: `Reorder: ${i.name} - ${Number(i.on_hand)} ${i.unit} left (reorder level ${Number(i.reorder_level)})` })
   }
+  const jl = Number(d.settings?.find((s) => s.key === 'jumbo_reorder_level')?.value || 0)
+  const js = d.jumbo?.[0]
+  if (js?.since && jl > 0 && Number(js.on_hand) <= jl) out.push({ key: `jumbo:${week}`, text: `Reorder: empty jumbo bags - ${js.on_hand} left (reorder level ${jl})` })
   for (const b of d.held || []) out.push({ key: `hold:${b.id}`, text: `Batch ${b.batch_no} is on QC hold${b.hold_reason ? `: ${b.hold_reason}` : ''}` })
   const since = now.getTime() - 3 * 86400000
   for (const l of d.logs || []) {
@@ -90,7 +93,7 @@ export function buildAlerts(d, now = new Date()) {
     const w = (d.weighments || []).filter((r) => istDate(r.weighed_at) === y)
     const runs = (d.runs || []).filter((r) => istDate(r.started_at) === y)
     const open = (d.orders || []).filter((o) => !['dispatched', 'cancelled'].includes(o.status))
-    const dueNow = computeDue(d.schedules || [], d.assets || [], d.hours || []).filter((s) => s.state === 'due').length
+    const dueNow = computeDue(d.schedules || [], d.assets || [], d.hours || [], now).filter((s) => s.state === 'due').length
     out.push({
       key: `daily:${today}`,
       text: [
@@ -134,12 +137,13 @@ async function load(c, now) {
   ])
   // Tables from migration_v8.sql; missing tables are skipped so older databases keep working
   const opt = async (q) => { const { data, error } = await q; return error ? [] : data || [] }
-  const [statutory, medicals, incidents] = await Promise.all([
+  const [statutory, medicals, incidents, jumbo] = await Promise.all([
     opt(c.from('statutory_items').select('id, title, next_due, remind_days, active')),
     opt(c.from('worker_health_status').select('id, name, next_exam_due, left_on')),
     opt(c.from('incidents').select('id, kind, severity, occurred_at, description, reported_to_authority').gte('occurred_at', new Date(now.getTime() - 60 * 86400000).toISOString())),
+    opt(c.from('jumbo_empty_stock').select('*')),
   ])
-  return { data: { mills, schedules, assets, hours, orders, spares, held, logs, lining, downtime, weighments, runs, licences, leases, settings, statutory, medicals, incidents }, sent: new Set(sent.map((s) => s.key)) }
+  return { data: { mills, schedules, assets, hours, orders, spares, held, logs, lining, downtime, weighments, runs, licences, leases, settings, statutory, medicals, incidents, jumbo }, sent: new Set(sent.map((s) => s.key)) }
 }
 
 export async function sendTelegram(token, chat, text, fetchFn = fetch) {
