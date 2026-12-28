@@ -63,4 +63,4 @@ body.ro [data-w],body.ro .slot label.btn{display:none!important}
 
 .flow .mill{border:0;background:none;padding:0;text-align:start;width:100%}.flow .mill:hover strong{text-decoration:underline;text-underline-offset:3px}
 .part{border:0;background:none;padding:0;text-align:start;display:grid;gap:3px;min-width:0;overflow-wrap:anywhere}.part:hover strong{text-decoration:underline;text-underline-offset:3px}
-.li .btn{white-space:nowrap;flex:none}
+.li .btn{white-space:nowrap}.li>:first-child{min-width:0;overflow-wrap:anywhere}@media(max-width:480px){.li .btn{padding-inline:11px}}
