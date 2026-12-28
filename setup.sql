@@ -91,6 +91,15 @@ create table if not exists ng_breaking (
   id uuid primary key default gen_random_uuid(), on_date date not null, shift int not null, who text not null, kg numeric not null check (kg > 0),
   created_at timestamptz not null default now(), unique (on_date, shift)
 );
+-- Weight written on the supplier's invoice, next to what the weighbridge showed
+alter table ng_trucks add column if not exists bill_kg numeric check (bill_kg > 0);
+-- Connection to the finance app: only a fingerprint of the code is kept, and nobody can read this table
+create table if not exists ng_link (id int primary key default 1 check (id = 1), key_hash text, made_at timestamptz, used_at timestamptz);
+insert into ng_link (id) values (1) on conflict do nothing;
+alter table ng_link enable row level security;
+revoke all on ng_link from anon, authenticated;
+-- Supplier and customer names the finance app sends, offered while typing so both apps spell them the same
+create table if not exists ng_names (kind text not null check (kind in ('supplier','customer')), name text not null check (trim(name) <> ''), id text generated always as (kind || ':' || name) stored, primary key (kind, name));
 -- Ball mill stops. No end yet = the mill is down now.
 create table if not exists ng_stops (
   id uuid primary key, mill int not null check (mill in (1,2)), start_at timestamptz not null, end_at timestamptz,
@@ -307,9 +316,9 @@ begin
   if exists (select 1 from ng_trucks where id = t) then return txid_current(); end if;  -- the same save sent twice
   if (p->>'date')::date > ng_today() then raise exception 'The date cannot be in the future'; end if;
   if p->>'dir' = 'out' and want = 0 then raise exception 'Pick the bags on this truck'; end if;
-  insert into ng_trucks (id, dir, on_date, vehicle, supplier, order_id, gross, tare, inv_no, eway_no, pass_no)
+  insert into ng_trucks (id, dir, on_date, vehicle, supplier, order_id, gross, tare, inv_no, eway_no, pass_no, bill_kg)
   values (t, p->>'dir', (p->>'date')::date, upper(trim(p->>'vehicle')), nullif(trim(p->>'supplier'), ''), (p->>'order_id')::uuid, (p->>'gross')::numeric, (p->>'tare')::numeric,
-          nullif(trim(p->>'inv'), ''), nullif(trim(p->>'eway'), ''), nullif(trim(p->>'pass'), ''));
+          nullif(trim(p->>'inv'), ''), nullif(trim(p->>'eway'), ''), nullif(trim(p->>'pass'), ''), case when p->>'dir' = 'in' then (p->>'bill')::numeric end);
   if want > 0 then
     update ng_bags set status = 'sent', truck_id = t where status = 'stock' and id in (select (x#>>'{}')::uuid from jsonb_array_elements(p->'bags') x);
     get diagnostics n = row_count;
@@ -322,7 +331,8 @@ begin
   perform ng_need('entry');
   if (p->>'date')::date > ng_today() then raise exception 'The date cannot be in the future'; end if;
   update ng_trucks set on_date = (p->>'date')::date, vehicle = upper(trim(p->>'vehicle')), supplier = case when dir = 'in' then nullif(trim(p->>'supplier'), '') end,
-    gross = (p->>'gross')::numeric, tare = (p->>'tare')::numeric, inv_no = nullif(trim(p->>'inv'), ''), eway_no = nullif(trim(p->>'eway'), ''), pass_no = nullif(trim(p->>'pass'), '')
+    gross = (p->>'gross')::numeric, tare = (p->>'tare')::numeric, inv_no = nullif(trim(p->>'inv'), ''), eway_no = nullif(trim(p->>'eway'), ''), pass_no = nullif(trim(p->>'pass'), ''),
+    bill_kg = case when dir = 'in' and p ? 'bill' then (p->>'bill')::numeric else bill_kg end
   where id = (p->>'id')::uuid;
   return txid_current();
 end $$;
@@ -436,9 +446,40 @@ begin
   return txid_current();
 end $$;
 
+-- ================= Connection to the finance app =================
+create or replace function ng_link_new() returns text language plpgsql security definer set search_path = public as $$
+declare k text := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+begin
+  perform ng_need('admin');
+  update ng_link set key_hash = encode(sha256(convert_to(k, 'UTF8')), 'hex'), made_at = now(), used_at = null where id = 1;
+  return k;
+end $$;
+create or replace function ng_link_off() returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('admin'); update ng_link set key_hash = null, used_at = null where id = 1; delete from ng_names where true; return txid_current(); end $$;
+create or replace function ng_link_state() returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin perform ng_need('admin'); return (select jsonb_build_object('on', key_hash is not null, 'made', made_at, 'used', used_at) from ng_link where id = 1); end $$;
+-- The only thing the outside can call, and only with the code. Takes names, gives truck weights and monthly tonnes.
+-- No papers, lab results, pay or logins go out.
+create or replace function ng_link_sync(p_key text, p_names jsonb) returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if not exists (select 1 from ng_link where id = 1 and key_hash = encode(sha256(convert_to(coalesce(p_key, ''), 'UTF8')), 'hex')) then
+    raise exception 'This connection code is no longer valid. Make a new one in the plant app.'; end if;
+  update ng_link set used_at = now() where id = 1;
+  if jsonb_typeof(p_names) = 'array' then
+    if jsonb_array_length(p_names) > 3000 then raise exception 'Too many names'; end if;
+    delete from ng_names where true;
+    insert into ng_names (kind, name) select x->>'kind', left(trim(x->>'name'), 200) from jsonb_array_elements(p_names) x where x->>'kind' in ('supplier','customer') and trim(x->>'name') <> '' on conflict do nothing;
+  end if;
+  return jsonb_build_object(
+    'in', (select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'date', t.on_date, 'vehicle', t.vehicle, 'supplier', t.supplier, 'invoice', t.inv_no, 'net', t.gross - t.tare, 'billed', t.bill_kg) order by t.on_date, t.created_at), '[]') from ng_trucks t where t.dir = 'in'),
+    'out', (select coalesce(jsonb_agg(jsonb_build_object('id', t.id, 'date', t.on_date, 'vehicle', t.vehicle, 'customer', o.customer, 'order', o.no, 'invoice', t.inv_no, 'net', t.gross - t.tare) order by t.on_date, t.created_at), '[]') from ng_trucks t join ng_orders o on o.id = t.order_id where t.dir = 'out'),
+    'months', (select coalesce(jsonb_agg(jsonb_build_object('month', m, 'made', made, 'fed', fed) order by m), '[]') from (
+      select m, sum(made) made, sum(fed) fed from (select to_char(on_date, 'YYYY-MM') m, sum(kg) made, 0 fed from ng_bags group by 1 union all select to_char(on_date, 'YYYY-MM'), 0, sum(feed_kg) from ng_shifts group by 1) a group by m) b));
+end $$;
+
 -- ================= Locks =================
 do $$ declare t text; begin
-  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_stops','ng_parts','ng_part_moves','ng_log'] loop
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_stops','ng_parts','ng_part_moves','ng_names','ng_log'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
     execute format('grant select on %I to authenticated', t);
@@ -453,6 +494,7 @@ do $$ declare f regprocedure; begin
     if f::text !~ '^ng_(need|log_row|run|mill_hours|part_left)\(' then execute format('grant execute on function %s to authenticated', f); end if;
   end loop;
 end $$;
+grant execute on function ng_link_sync(text, jsonb) to anon, authenticated;
 
 -- ================= File storage (private) =================
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

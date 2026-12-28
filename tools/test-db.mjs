@@ -98,6 +98,22 @@ const us = id(); await call('ng_move_part', us, pt, D(), 'used', 3, 1, 'Main dri
 await no(call('ng_move_part', id(), pt, D(), 'used', 2, 1, ''), /Only 1 nos/); await no(call('ng_delete_part_move', pm), /More has been used/); await no(call('ng_move_part', id(), pt, D(-1), 'in', 2, null, ''), /future/)
 const dl = await call('ng_delete_part', pt); assert.equal(await count('ng_part_moves'), 0); await call('ng_undo', dl); assert.equal(await count('ng_part_moves'), 2)
 
+// weight on the invoice, and an edit from an older open page keeps it
+const bt = id(); await call('ng_add_truck', { id: bt, dir: 'in', date: D(), vehicle: 'ts1', supplier: 'SSR', gross: 40000, tare: 13500, inv: 'B7', bill: 26800 })
+const bill = async () => (await db.query('select bill_kg::float b from ng_trucks where id = $1', [bt])).rows[0].b
+assert.equal(await bill(), 26800); await call('ng_edit_truck', { id: bt, date: D(), vehicle: 'ts1', supplier: 'SSR', gross: 40000, tare: 13400, inv: 'B7' }); assert.equal(await bill(), 26800)
+const eb = await call('ng_edit_truck', { id: bt, date: D(), vehicle: 'ts1', supplier: 'SSR', gross: 40000, tare: 13400, inv: 'B7', bill: null }); assert.equal(await bill(), null); await call('ng_undo', eb); assert.equal(await bill(), 26800)
+// connection to finance: only an admin makes the code, only the code opens it, and it can be cut
+await no(call('ng_link_new'), /not allowed/); await no(db.query('select * from ng_link'), /permission denied/)
+await as('boss'); const key = await call('ng_link_new'); assert.ok(key.length >= 60); assert.equal((await call('ng_link_state')).used, null)
+await db.exec("reset role; select set_config('app.uid','',false); set role anon")
+await no(call('ng_link_sync', key + 'x', null), /no longer valid/); await no(call('ng_link_sync', null, null), /no longer valid/); await no(call('ng_link_new'), /permission denied/); await no(db.query('select * from ng_trucks'), /permission denied/); await no(db.query('select * from ng_names'), /permission denied/)
+const got = await call('ng_link_sync', key, JSON.stringify([{ kind: 'supplier', name: ' SSR ' }, { kind: 'supplier', name: 'SSR' }, { kind: 'other', name: 'x' }, { kind: 'customer', name: 'Acme' }]))
+const g1 = got.in.find((x) => x.id === bt); assert.deepEqual([g1.net, g1.billed, g1.invoice, g1.supplier], [26600, 26800, 'B7', 'SSR']); assert.deepEqual(Object.keys(got).sort(), ['in', 'months', 'out'])
+await as('boss'); assert.equal(await count('ng_names'), 2); assert.ok((await call('ng_link_state')).used)
+await call('ng_link_off'); await db.exec("reset role; set role anon"); await no(call('ng_link_sync', key, null), /no longer valid/)
+await as('staff')
+
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
 await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
 await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)

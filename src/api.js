@@ -24,14 +24,14 @@ const newer = (table, ...order) => all(table, ...order).catch((e) => { if (/sche
 const n = (v) => (v == null ? '' : Number(v)), s = (v) => v ?? ''
 
 export async function load(admin) {
-  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, users, log] = await Promise.all([
+  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, users, log] = await Promise.all([
     sb.from('ng_settings').select('*').single().then(ok), all('ng_orders', 'created_at'), all('ng_trucks', 'on_date', 'created_at'), all('ng_papers', 'created_at'),
     all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), newer('ng_pay', 'from_date'), newer('ng_breaking', 'on_date', 'shift'),
-    newer('ng_stops', 'start_at'), newer('ng_parts', 'name'), newer('ng_part_moves', 'on_date', 'created_at'),
+    newer('ng_stops', 'start_at'), newer('ng_parts', 'name'), newer('ng_part_moves', 'on_date', 'created_at'), newer('ng_names', 'name'),
     admin ? all('ng_users', 'created_at') : [],
     admin ? sb.from('ng_log').select('id, at, who, tbl, op, old, new, undone').order('id', { ascending: false }).limit(60).then(ok) : [],
   ])
-  const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
+  const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
   return {
     ops: set.operators, mesh: set.meshes, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date,
     orders: orders.map((x) => ({ id: x.id, no: x.no, cust: x.customer, mesh: x.mesh, kg: +x.kg, white: n(x.min_white), fe: n(x.max_fe), due: s(x.due), closed: x.closed })),
@@ -43,9 +43,11 @@ export async function load(admin) {
     parts: parts && pmoves && parts.map((x) => { const mv = pmoves.filter((y) => y.part_id === x.id).map((y) => ({ id: y.id, date: y.on_date, kind: y.kind, qty: +y.qty, m: y.mill, note: s(y.note) })); return { id: x.id, name: x.name, unit: x.unit, place: s(x.place), low: +x.low, mv, left: Math.round(mv.reduce((a, y) => a + (y.kind === 'used' ? -y.qty : y.qty), 0) * 100) / 100 } }),
     pay: pay && breaking && pay.map((x) => ({ id: x.id, who: x.who, work: x.work, basis: x.basis, rate: +x.rate, from: x.from_date, to: x.to_date })),
     brk: (breaking || []).map((x) => ({ date: x.on_date, shift: x.shift, who: x.who, kg: +x.kg })),
-    users, log,
+    names, users, log,
   }
 }
+// Everything the finance app needs to reach this database, in one line to copy
+export const linkCode = (k) => 'NG1.' + btoa(JSON.stringify({ u: url, a: key, k }))
 export const rpc = async (fn, args) => ok(await sb.rpc(fn, args))
 
 // ---------- files ----------

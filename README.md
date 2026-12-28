@@ -33,6 +33,9 @@ The old tables and the `photos` storage must stay in the project. The old code i
 - Bag numbers look like `26/12/26 NG(1) 10`: date, mill, running number. Whether they restart is a setting (never, daily, monthly, yearly).
 - Production is entered by shift, or once for the whole day. One mill cannot have both on the same date. Type each weight, or just the
   number of jumbos and their usual weight.
+- Invoice weights (Trucks): the weight on the supplier's invoice against the weighbridge, per truck, invoice and supplier. Red from 0.5% short.
+- Finance app: Plant setup > Make a connection code, then paste it in the finance app under Plant Link. The code opens one database function
+  (`ng_link_sync`) that gives truck weights and monthly tonnes and takes supplier and customer names. Disconnect or a new code cuts the old one.
 - Ball mills: mark a mill down with the reason (lining change, maintenance, power cut...) and running when it starts. The same stop typed in the
   shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
 - Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
