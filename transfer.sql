@@ -139,6 +139,9 @@ begin
   select count(*) into a from pg_temp.old('maintenance_schedules');
   select count(distinct j->>'id') into b from pg_temp.old('maintenance_schedules') j join ng_jobs n on n.id in (md5(j->>'id' || true)::uuid, md5(j->>'id' || false)::uuid);
   insert into ng_report (item, found, copied) values ('Service jobs', a, b);
+  update ng_report set note = 'Kept in the database. The app now records mill stops instead of a maintenance list' where item = 'Service jobs' and a > 0;
+  select count(*) into a from pg_temp.old('spare_items'); select count(*) into b from pg_temp.old('spare_items') j join ng_parts p on p.id = (j->>'id')::uuid;
+  if a > 0 then insert into ng_report (item, found, copied, note) values ('Spare parts', a, b, 'With every purchase and use. Copied by setup.sql'); end if;
 
   -- Setup: only while it is still untouched
   if exists (select 1 from ng_settings where cardinality(operators) = 0) then
@@ -156,7 +159,7 @@ begin
   end if;
 
   -- Still in the old tables, but the new app has no screen for these yet
-  for tb in select unnest(array['spare_items','spare_moves','licences','workers','worker_medicals','incidents','env_monitoring','statutory_items','washing_runs','lab_reports','maintenance_logs','lining_inspections','shift_notes','dust_logs','stock_counts','qc_samples']) loop
+  for tb in select unnest(array['licences','workers','worker_medicals','incidents','env_monitoring','statutory_items','washing_runs','lab_reports','maintenance_logs','lining_inspections','shift_notes','dust_logs','stock_counts','qc_samples']) loop
     select count(*) into a from pg_temp.old(tb);
     if a > 0 then insert into ng_report (item, found, copied, note) values (initcap(left(tb, 1)) || substr(replace(tb, '_', ' '), 2), a, 0, 'Kept safely in the old table. The new app has no screen for it yet'); end if;
   end loop;

@@ -1,6 +1,6 @@
 # Nova Geo plant app
 
-Operations for two ball mills: shift entry, numbered jumbo bags, trucks with their papers, orders, lab, maintenance.
+Operations for two ball mills: shift entry, numbered jumbo bags, trucks with their papers, orders, lab, labour, mill stops and spare parts.
 
 ## Switching from the old operations app
 
@@ -33,6 +33,8 @@ The old tables and the `photos` storage must stay in the project. The old code i
 - Bag numbers look like `26/12/26 NG(1) 10`: date, mill, running number. Whether they restart is a setting (never, daily, monthly, yearly).
 - Production is entered by shift, or once for the whole day. One mill cannot have both on the same date. Type each weight, or just the
   number of jumbos and their usual weight.
+- Ball mills: mark a mill down with the reason (lining change, maintenance, power cut...) and running when it starts. The same stop typed in the
+  shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
 - Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
   counted on powder filled, breaking on quartz broken, a salary by calendar days.
 - **After updating the code**, run `setup.sql` again in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once

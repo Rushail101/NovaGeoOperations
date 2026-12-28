@@ -82,10 +82,26 @@ await as('boss'); await call('ng_save_settings', J(set))
 await call('ng_save_shift', D(1), 0, J([row(1, 10, [1000])])) // daily restart: 10 again on another day
 assert.ok((await q('select * from ng_log')).length > 20)
 
+// mill stops: one at a time per mill, no overlap, not in the future, undo reopens
+await as('staff')
+const T = (h) => new Date(Date.now() - h * 36e5).toISOString(), st = id()
+await call('ng_save_stop', st, 1, T(5), null, 'Lining change', '')
+await no(call('ng_save_stop', id(), 1, T(2), null, 'Power cut', ''), /already marked down/); await call('ng_save_stop', id(), 2, T(2), null, 'Power cut', '')
+await no(call('ng_save_stop', id(), 1, T(9), T(4), 'Power cut', ''), /already marked down/); await no(call('ng_save_stop', st, 1, T(5), T(-3), 'Lining change', ''), /future/); await no(call('ng_save_stop', st, 1, T(5), T(6), 'Lining change', ''), /before it stopped/)
+const up = await call('ng_save_stop', st, 1, T(5), T(1), 'Lining change', 'done'); await call('ng_save_stop', id(), 1, T(9), T(6), 'Breakdown', ''); await call('ng_undo', up)
+assert.equal(await count('ng_stops where end_at is null'), 2)
+
+// spare parts: never below zero, no double names, a double-tapped save counts once, undo of a deletion brings the history back
+const pt = id(), pm = id(); await call('ng_add_part', pt, 'V belt', '', 'Rack 2', 1, pm, D(3), 4, 'Bill 9')
+await no(call('ng_add_part', id(), 'v BELT', '', 'Rack 3', 0, id(), D(), 1, ''), /already on the list/)
+const us = id(); await call('ng_move_part', us, pt, D(), 'used', 3, 1, 'Main drive'); await call('ng_move_part', us, pt, D(), 'used', 3, 1, 'Main drive')
+await no(call('ng_move_part', id(), pt, D(), 'used', 2, 1, ''), /Only 1 nos/); await no(call('ng_delete_part_move', pm), /More has been used/); await no(call('ng_move_part', id(), pt, D(-1), 'in', 2, null, ''), /future/)
+const dl = await call('ng_delete_part', pt); assert.equal(await count('ng_part_moves'), 0); await call('ng_undo', dl); assert.equal(await count('ng_part_moves'), 2)
+
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
-await as('partner'); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
+await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
 await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)
-await as('stranger'); for (const x of ['ng_pay', 'ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
+await as('stranger'); for (const x of ['ng_pay', 'ng_stops', 'ng_parts', 'ng_part_moves', 'ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
 await as('staff'); for (const s of ["update ng_bags set kg = 1", "delete from ng_trucks", "update ng_users set role = 'admin'"]) await no(q(s), /permission denied/)
-await as(''); await no(q('select * from ng_bags'), /permission denied/); await no(q('select ng_me()'), /permission denied/); await no(call('ng_need', 'view'), /permission denied/)
+await as(''); await no(q('select * from ng_bags'), /permission denied/); await no(q('select ng_me()'), /permission denied/); await no(call('ng_need', 'view'), /permission denied/); await no(call('ng_save_stop', id(), 1, T(1), null, 'x', ''), /permission denied/)
 console.log('database: all tests passed')

@@ -60,3 +60,7 @@ dialog{max-height:calc(100dvh - 32px);overflow:auto}dialog.wide{width:min(720px,
 @media(max-width:760px){.gate{grid-template-columns:1fr;grid-template-rows:auto 1fr}.gate>div:first-child svg{max-width:230px}.gate>div{align-content:start}}
 body.ro [data-w],body.ro .slot label.btn{display:none!important}
 @media print{nav,#toast{display:none!important}}
+
+.flow .mill{border:0;background:none;padding:0;text-align:start;width:100%}.flow .mill:hover strong{text-decoration:underline;text-underline-offset:3px}
+.part{border:0;background:none;padding:0;text-align:start;display:grid;gap:3px;min-width:0;overflow-wrap:anywhere}.part:hover strong{text-decoration:underline;text-underline-offset:3px}
+.li .btn{white-space:nowrap;flex:none}

@@ -91,6 +91,35 @@ create table if not exists ng_breaking (
   id uuid primary key default gen_random_uuid(), on_date date not null, shift int not null, who text not null, kg numeric not null check (kg > 0),
   created_at timestamptz not null default now(), unique (on_date, shift)
 );
+-- Ball mill stops. No end yet = the mill is down now.
+create table if not exists ng_stops (
+  id uuid primary key, mill int not null check (mill in (1,2)), start_at timestamptz not null, end_at timestamptz,
+  reason text not null check (trim(reason) <> ''), note text, created_at timestamptz not null default now(), check (end_at > start_at)
+);
+-- Spare parts, where they are kept, and every purchase and use
+create table if not exists ng_parts (
+  id uuid primary key, name text not null check (trim(name) <> ''), unit text not null default 'nos', place text,
+  low numeric not null default 0 check (low >= 0), created_at timestamptz not null default now()
+);
+create unique index if not exists ng_parts_name on ng_parts (lower(name));
+create table if not exists ng_part_moves (
+  id uuid primary key, part_id uuid not null references ng_parts(id) on delete cascade, on_date date not null,
+  kind text not null check (kind in ('in','used','fix')), qty numeric not null check (qty <> 0 and (kind = 'fix' or qty > 0)),
+  mill int check (mill in (1,2)), note text, created_at timestamptz not null default now()
+);
+create index if not exists ng_part_moves_part on ng_part_moves (part_id);
+-- Spare parts of the old operations app, once: only while this list has never been used. The old tables are only read.
+do $$ begin
+  if to_regclass('public.spare_items') is null or to_regclass('public.spare_moves') is null or exists (select 1 from ng_parts) then return; end if;
+  if to_regclass('public.ng_log') is not null then if exists (select 1 from ng_log where tbl = 'ng_parts') then return; end if; end if;
+  insert into ng_parts (id, name, unit, place, low, created_at)
+  select id, trim(name), coalesce(nullif(trim(unit), ''), 'nos'), nullif(trim(location), ''), greatest(reorder_level, 0), coalesce(created_at, now()) from spare_items where active and trim(name) <> '' on conflict do nothing;
+  insert into ng_part_moves (id, part_id, on_date, kind, qty, mill, note, created_at)
+  select v.id, v.item_id, (v.moved_at at time zone 'Asia/Kolkata')::date, case v.kind when 'out' then 'used' when 'adjust' then 'fix' else 'in' end, v.qty,
+         (select case when x.n in (1, 2) then x.n end from (select coalesce((to_jsonb(m)->>'mill_no')::int, substring(m.name from '([0-9]{1,2})\s*$')::int) n from mills m where m.id = v.mill_id) x),
+         nullif(concat_ws(', ', nullif(trim(v.supplier), ''), nullif(trim(v.ref_no), ''), nullif(trim(v.notes), '')), ''), coalesce(v.created_at, v.moved_at)
+    from spare_moves v join ng_parts p on p.id = v.item_id;
+end $$;
 -- Who changed what. Also what Undo works from.
 create table if not exists ng_log (
   id bigint generated always as identity primary key, at timestamptz not null default now(), tx bigint not null default txid_current(),
@@ -139,7 +168,7 @@ begin
   return null;
 end $$;
 do $$ declare t text; begin
-  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking'] loop
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_stops','ng_parts','ng_part_moves'] loop
     execute format('drop trigger if exists ng_logged on %I', t);
     execute format('create trigger ng_logged after insert or update or delete on %I for each row execute function ng_log_row()', t);
   end loop;
@@ -342,6 +371,63 @@ create or replace function ng_job_done(p_id uuid) returns bigint language plpgsq
 begin perform ng_need('entry'); update ng_jobs set last_hours = ng_mill_hours(mill), last_date = ng_today() where id = p_id; return txid_current(); end $$;
 create or replace function ng_delete_job(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
 begin perform ng_need('entry'); delete from ng_jobs where id = p_id; return txid_current(); end $$;
+-- One save for: down now (no end), running again (end added), an earlier stop, and a correction
+create or replace function ng_save_stop(p_id uuid, p_mill int, p_from timestamptz, p_to timestamptz, p_reason text, p_note text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724005);
+  if p_from is null then raise exception 'Enter when the mill stopped'; end if;
+  if greatest(p_from, p_to) > now() + interval '5 minutes' then raise exception 'The time cannot be in the future'; end if;
+  if p_to <= p_from then raise exception 'The mill cannot start again before it stopped'; end if;
+  if exists (select 1 from ng_stops where mill = p_mill and id <> p_id and tstzrange(start_at, end_at) && tstzrange(p_from, p_to)) then
+    raise exception 'Mill % is already marked down for part of this time', p_mill; end if;
+  insert into ng_stops (id, mill, start_at, end_at, reason, note) values (p_id, p_mill, p_from, p_to, trim(p_reason), nullif(trim(p_note), ''))
+  on conflict (id) do update set mill = excluded.mill, start_at = excluded.start_at, end_at = excluded.end_at, reason = excluded.reason, note = excluded.note;
+  return txid_current();
+end $$;
+create or replace function ng_delete_stop(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); delete from ng_stops where id = p_id; return txid_current(); end $$;
+
+create or replace function ng_part_left(p uuid) returns numeric language sql stable security definer set search_path = public as $$
+  select coalesce(sum(case kind when 'used' then -qty else qty end), 0) from ng_part_moves where part_id = p $$;
+create or replace function ng_save_part(p_id uuid, p_name text, p_unit text, p_place text, p_low numeric) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if exists (select 1 from ng_parts where lower(name) = lower(trim(p_name)) and id <> p_id) then raise exception '% is already on the list', trim(p_name); end if;
+  insert into ng_parts (id, name, unit, place, low) values (p_id, trim(p_name), coalesce(nullif(trim(p_unit), ''), 'nos'), nullif(trim(p_place), ''), coalesce(p_low, 0))
+  on conflict (id) do update set name = excluded.name, unit = excluded.unit, place = excluded.place, low = excluded.low;
+  return txid_current();
+end $$;
+create or replace function ng_move_part(p_id uuid, p_part uuid, p_date date, p_kind text, p_qty numeric, p_mill int, p_note text) returns bigint language plpgsql security definer set search_path = public as $$
+declare x ng_parts;
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724006);
+  if p_date is null or p_date > ng_today() then raise exception 'The date cannot be in the future'; end if;
+  if exists (select 1 from ng_part_moves where id = p_id) then return txid_current(); end if;  -- the same save sent twice
+  insert into ng_part_moves (id, part_id, on_date, kind, qty, mill, note) values (p_id, p_part, p_date, p_kind, p_qty, p_mill, nullif(trim(p_note), ''));
+  if ng_part_left(p_part) < 0 then select * into x from ng_parts where id = p_part;
+    raise exception 'Only % % of % left. If the count is wrong, enter a count correction first.', trim_scale(ng_part_left(p_part) - case p_kind when 'used' then -p_qty else p_qty end), x.unit, x.name; end if;
+  return txid_current();
+end $$;
+-- A new part together with its first purchase
+create or replace function ng_add_part(p_id uuid, p_name text, p_unit text, p_place text, p_low numeric, p_move uuid, p_date date, p_qty numeric, p_note text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_save_part(p_id, p_name, p_unit, p_place, p_low);
+  if p_qty > 0 then perform ng_move_part(p_move, p_id, p_date, 'in', p_qty, null, p_note); end if;
+  return txid_current();
+end $$;
+create or replace function ng_delete_part_move(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+declare p uuid;
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724006);
+  delete from ng_part_moves where id = p_id returning part_id into p;
+  if ng_part_left(p) < 0 then raise exception 'More has been used since than would be left. Delete those entries first.'; end if;
+  return txid_current();
+end $$;
+create or replace function ng_delete_part(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); delete from ng_part_moves where part_id = p_id; delete from ng_parts where id = p_id; return txid_current(); end $$;
 create or replace function ng_save_settings(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
 begin
   perform ng_need('admin');
@@ -352,7 +438,7 @@ end $$;
 
 -- ================= Locks =================
 do $$ declare t text; begin
-  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_log'] loop
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_stops','ng_parts','ng_part_moves','ng_log'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
     execute format('grant select on %I to authenticated', t);
@@ -364,7 +450,7 @@ end $$;
 do $$ declare f regprocedure; begin
   for f in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname like 'ng\_%' loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
-    if f::text !~ '^ng_(need|log_row|run|mill_hours)\(' then execute format('grant execute on function %s to authenticated', f); end if;
+    if f::text !~ '^ng_(need|log_row|run|mill_hours|part_left)\(' then execute format('grant execute on function %s to authenticated', f); end if;
   end loop;
 end $$;
 

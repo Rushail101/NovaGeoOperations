@@ -31,7 +31,8 @@ export async function oldApp(db, upTo = 10) {
   }
   const mill = await one("insert into assets (name, kind, mill_id) values ('Mill 1 bearing', 'bearing', $1) returning id", [m1]), fan = await one("insert into assets (name, kind) values ('Bag filter fan', 'fan') returning id")
   await db.query("insert into maintenance_schedules (asset_id, task, every_hours, every_days, last_done_at, last_done_hours) values ($1, 'Grease', 100, 30, now() - interval '5 days', 4), ($2, 'Clean', null, 7, null, null)", [mill, fan])
-  await db.exec("insert into spare_items (name, category) values ('Belt', 'other')")
+  const belt = await one("insert into spare_items (name, category, location, reorder_level) values ('Belt', 'other', 'Rack 1', 2) returning id")
+  await db.query("insert into spare_moves (item_id, moved_at, kind, qty, mill_id, supplier) values ($1, '2026-10-01T23:00+05:30', 'in', 5, null, 'Shop'), ($1, '2026-10-02T10:00+05:30', 'out', 2, $2, null), ($1, '2026-10-03T10:00+05:30', 'adjust', -1, null, null)", [belt, m2])
   return nos
 }
 async function check(upTo) {
@@ -52,6 +53,7 @@ async function check(upTo) {
   if (upTo === 10) { assert.match(bags[3].nm, /NG\(1\) 10$/); assert.equal(await n('ng_moves'), 2) }
   const [raw] = await q("select (select open_quartz from ng_settings) + (select sum(gross - tare) from ng_trucks where dir = 'in') - (select sum(feed_kg) from ng_shifts) x"); assert.equal(Number(raw.x), 25000 - 7000)
   assert.equal(await n("ng_jobs where name like '%Grease' or name like '%Clean'"), 3); assert.equal(await n("ng_jobs where last_hours is null"), 0)
+  assert.deepEqual(await q('select p.name, p.place, m.on_date::text d, m.kind, m.qty::float q, m.mill, m.note from ng_part_moves m join ng_parts p on p.id = m.part_id order by 3'), [{ name: 'Belt', place: 'Rack 1', d: '2026-10-01', kind: 'in', q: 5, mill: null, note: 'Shop' }, { name: 'Belt', place: 'Rack 1', d: '2026-10-02', kind: 'used', q: 2, mill: 2, note: null }, { name: 'Belt', place: 'Rack 1', d: '2026-10-03', kind: 'fix', q: -1, mill: null, note: null }])
   assert.equal(await n('ng_log'), 0)
   // new numbering is not disturbed by the old numbers
   await db.exec(`select set_config('app.uid', (select id::text from ng_users where role = 'admin'), false)`)
