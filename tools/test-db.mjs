@@ -34,6 +34,18 @@ const tx2 = await call('ng_save_shift', D(), 1, J([row(1, 13, [1000], { down: 0 
 await call('ng_undo', tx2); assert.equal(await count('ng_shifts'), 2); assert.equal(await count('ng_bags'), 4)
 await no(call('ng_undo', tx2), /Nothing/)
 
+// whole-day entries, breaking and pay
+await no(call('ng_save_shift', D(), -1, J([row(1, 13, [1000])])), /already entered by shift/)
+const day = await call('ng_save_shift', D(2), -1, J([row(1, 50, [1000, 1000], { hours: 20 }), { breaking: { who: 'Breakers', kg: 6000 } }]))
+await no(call('ng_save_shift', D(2), 0, J([row(1, 60, [])])), /as a whole day/); await no(call('ng_save_shift', D(2), 0, J([{ breaking: { who: 'X', kg: 1 } }])), /as a whole day/)
+assert.equal(await count('ng_breaking'), 1); await call('ng_undo', day); assert.equal(await count('ng_breaking'), 0); assert.equal(await count('ng_bags'), 4)
+await call('ng_save_shift', D(2), 0, J([{ breaking: { who: 'Breakers', kg: 5000 } }])); await call('ng_save_shift', D(2), 0, J([{ breaking: { who: '', kg: null } }])); assert.equal(await count('ng_breaking'), 0)
+await call('ng_set_pay', id(), 'Crew A', 'operating', 'tonne', 300, D(40)); await call('ng_set_pay', id(), ' crew a ', 'operating', 'month', 15000, D(10)); await call('ng_set_pay', id(), 'Crew A', 'operating', 'month', 16000, D(10))
+const pays = await q('select id, who, basis, rate::int, (to_date is null) open, (to_date - from_date) len from ng_pay order by from_date')
+assert.deepEqual(pays.map(({ id: _, ...x }) => x), [{ who: 'Crew A', basis: 'tonne', rate: 300, open: false, len: 29 }, { who: 'Crew A', basis: 'month', rate: 16000, open: true, len: null }])
+await no(call('ng_end_pay', pays[1].id, D(11)), /before this pay started/); await call('ng_end_pay', pays[1].id, D(1)); await no(call('ng_set_pay', id(), 'B', 'other', 'tonne', 5, D()), /check constraint/)
+await call('ng_delete_pay', pays[0].id); assert.equal(await count('ng_pay'), 1)
+
 // order, truck out with papers
 const o = id(), o2 = id()
 await call('ng_save_order', J({ id: o, customer: 'Acme', mesh: '200 mesh', kg: 5000, white: 94, fe: null, due: D(-3) }))
@@ -73,7 +85,7 @@ assert.ok((await q('select * from ng_log')).length > 20)
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
 await as('partner'); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
 await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)
-await as('stranger'); for (const x of ['ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
+await as('stranger'); for (const x of ['ng_pay', 'ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
 await as('staff'); for (const s of ["update ng_bags set kg = 1", "delete from ng_trucks", "update ng_users set role = 'admin'"]) await no(q(s), /permission denied/)
 await as(''); await no(q('select * from ng_bags'), /permission denied/); await no(q('select ng_me()'), /permission denied/); await no(call('ng_need', 'view'), /permission denied/)
 console.log('database: all tests passed')

@@ -79,6 +79,18 @@ create table if not exists ng_jobs (
 );
 alter table ng_jobs drop constraint if exists ng_jobs_mill_check;
 alter table ng_jobs add constraint ng_jobs_mill_check check (mill in (0,1,2));
+-- Labour. One row is one pay arrangement for a period; a change of pay closes the old row and starts a new one.
+create table if not exists ng_pay (
+  id uuid primary key, who text not null check (trim(who) <> ''), work text not null check (work in ('operating','breaking','other')),
+  basis text not null check (basis in ('tonne','month')), rate numeric not null check (rate > 0),
+  from_date date not null, to_date date, created_at timestamptz not null default now(),
+  unique (who, work, from_date), check (to_date is null or to_date >= from_date), check (work <> 'other' or basis = 'month')
+);
+-- Quartz lumps broken in the yard (not tied to a mill). Shift -1 means the whole day, as in ng_shifts and ng_bags.
+create table if not exists ng_breaking (
+  id uuid primary key default gen_random_uuid(), on_date date not null, shift int not null, who text not null, kg numeric not null check (kg > 0),
+  created_at timestamptz not null default now(), unique (on_date, shift)
+);
 -- Who changed what. Also what Undo works from.
 create table if not exists ng_log (
   id bigint generated always as identity primary key, at timestamptz not null default now(), tx bigint not null default txid_current(),
@@ -127,7 +139,7 @@ begin
   return null;
 end $$;
 do $$ declare t text; begin
-  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs'] loop
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking'] loop
     execute format('drop trigger if exists ng_logged on %I', t);
     execute format('create trigger ng_logged after insert or update or delete on %I for each row execute function ng_log_row()', t);
   end loop;
@@ -163,7 +175,8 @@ create or replace function ng_run(d date) returns date language sql stable secur
 $$;
 create or replace function ng_bag_name(m int, n int, d date) returns text language sql immutable as $$ select to_char(d, 'DD/MM/YY') || ' NG(' || m || ') ' || n $$;
 
--- p_rows: [{mill, operator, hours, feed, down, why, kwh, mesh, first, weights: [..]}]
+-- p_shift: 0, 1, .. or -1 for the whole day. One mill has either shifts or a whole-day entry on a date, never both.
+-- p_rows: [{mill, operator, hours, feed, down, why, kwh, mesh, first, weights: [..]}] and optionally {breaking: {who, kg}}
 create or replace function ng_save_shift(p_date date, p_shift int, p_rows jsonb) returns bigint language plpgsql security definer set search_path = public as $$
 declare r jsonb; w jsonb; m int; k int; taken text;
 begin
@@ -171,7 +184,17 @@ begin
   if p_date is null or p_date > ng_today() then raise exception 'The production date cannot be in the future'; end if;
   perform pg_advisory_xact_lock(724002);
   for r in select * from jsonb_array_elements(p_rows) loop
+    if r ? 'breaking' then
+      if coalesce(trim(r->'breaking'->>'who'), '') = '' then delete from ng_breaking where on_date = p_date and shift = p_shift; continue; end if;
+      if exists (select 1 from ng_breaking where on_date = p_date and (shift = -1) <> (p_shift = -1)) then
+        raise exception 'Breaking is already entered % for this day. Use that entry, or clear it first.', case when p_shift = -1 then 'by shift' else 'as a whole day' end; end if;
+      insert into ng_breaking (on_date, shift, who, kg) values (p_date, p_shift, trim(r->'breaking'->>'who'), (r->'breaking'->>'kg')::numeric)
+      on conflict (on_date, shift) do update set who = excluded.who, kg = excluded.kg;
+      continue;
+    end if;
     m := (r->>'mill')::int;
+    if exists (select 1 from ng_shifts where on_date = p_date and mill = m and (shift = -1) <> (p_shift = -1)) then
+      raise exception 'Mill % is already entered % for this day. Use that entry, or delete it first.', m, case when p_shift = -1 then 'by shift' else 'as a whole day' end; end if;
     insert into ng_shifts (on_date, shift, mill, operator, hours, feed_kg, down_h, why, kwh)
     values (p_date, p_shift, m, r->>'operator', (r->>'hours')::numeric, (r->>'feed')::numeric, coalesce((r->>'down')::numeric, 0), nullif(r->>'why', ''), (r->>'kwh')::numeric)
     on conflict (on_date, shift, mill) do update set operator = excluded.operator, hours = excluded.hours, feed_kg = excluded.feed_kg, down_h = excluded.down_h, why = excluded.why, kwh = excluded.kwh;
@@ -189,6 +212,29 @@ begin
   end loop;
   return txid_current();
 end $$;
+-- Sets pay from a date on. The arrangement before it ends the day before; the same start date corrects that arrangement.
+create or replace function ng_set_pay(p_id uuid, p_who text, p_work text, p_basis text, p_rate numeric, p_from date) returns bigint language plpgsql security definer set search_path = public as $$
+declare w text := trim(p_who);
+begin
+  perform ng_need('entry');
+  perform pg_advisory_xact_lock(724004);
+  select who into w from ng_pay where lower(who) = lower(trim(p_who)) limit 1;
+  w := coalesce(w, trim(p_who));
+  update ng_pay set to_date = p_from - 1 where who = w and work = p_work and from_date < p_from and (to_date is null or to_date >= p_from);
+  insert into ng_pay (id, who, work, basis, rate, from_date, to_date)
+  values (p_id, w, p_work, p_basis, p_rate, p_from, (select min(from_date) - 1 from ng_pay where who = w and work = p_work and from_date > p_from))
+  on conflict (who, work, from_date) do update set basis = excluded.basis, rate = excluded.rate;
+  return txid_current();
+end $$;
+create or replace function ng_end_pay(p_id uuid, p_to date) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if p_to < (select from_date from ng_pay where id = p_id) then raise exception 'The last day is before this pay started'; end if;
+  update ng_pay set to_date = p_to where id = p_id;
+  return txid_current();
+end $$;
+create or replace function ng_delete_pay(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
+begin perform ng_need('entry'); delete from ng_pay where id = p_id; return txid_current(); end $$;
 create or replace function ng_delete_shift(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
 begin
   perform ng_need('entry');
@@ -306,7 +352,7 @@ end $$;
 
 -- ================= Locks =================
 do $$ declare t text; begin
-  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_log'] loop
+  foreach t in array array['ng_users','ng_settings','ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_pay','ng_breaking','ng_log'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
     execute format('grant select on %I to authenticated', t);

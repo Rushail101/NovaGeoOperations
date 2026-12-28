@@ -19,12 +19,14 @@ async function all(table, ...order) {
     if (d.length < 1000) return rows
   }
 }
+// Tables added after the first version: null when this database has not been updated yet, so the rest of the app still opens
+const newer = (table, ...order) => all(table, ...order).catch((e) => { if (/schema cache|does not exist/i.test(e.message)) return null; throw e })
 const n = (v) => (v == null ? '' : Number(v)), s = (v) => v ?? ''
 
 export async function load(admin) {
-  const [set, orders, trucks, papers, shifts, bags, moves, jobs, users, log] = await Promise.all([
+  const [set, orders, trucks, papers, shifts, bags, moves, jobs, pay, breaking, users, log] = await Promise.all([
     sb.from('ng_settings').select('*').single().then(ok), all('ng_orders', 'created_at'), all('ng_trucks', 'on_date', 'created_at'), all('ng_papers', 'created_at'),
-    all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), all('ng_jobs', 'created_at'),
+    all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), all('ng_jobs', 'created_at'), newer('ng_pay', 'from_date'), newer('ng_breaking', 'on_date', 'shift'),
     admin ? all('ng_users', 'created_at') : [],
     admin ? sb.from('ng_log').select('id, at, who, tbl, op, old, new, undone').order('id', { ascending: false }).limit(60).then(ok) : [],
   ])
@@ -37,6 +39,8 @@ export async function load(admin) {
     bags: bags.map((x) => ({ id: x.id, m: x.mill, n: x.no, old: s(x.old_no), date: x.on_date, shift: x.shift, kg: +x.kg, mesh: x.mesh, st: x.status, white: n(x.white), fe: n(x.fe), truck: x.truck_id, at: x.created_at })),
     moves: moves.map((x) => ({ id: x.id, date: x.on_date, kind: x.kind, qty: x.qty, note: s(x.note), at: x.created_at })),
     jobs: jobs.map((x) => ({ id: x.id, mill: x.mill, name: x.name, by: x.by_hours ? 'h' : 'd', every: +x.every, last: x.by_hours ? +x.last_hours : x.last_date })),
+    pay: pay && breaking && pay.map((x) => ({ id: x.id, who: x.who, work: x.work, basis: x.basis, rate: +x.rate, from: x.from_date, to: x.to_date })),
+    brk: (breaking || []).map((x) => ({ date: x.on_date, shift: x.shift, who: x.who, kg: +x.kg })),
     users, log,
   }
 }

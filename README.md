@@ -31,6 +31,12 @@ The old tables and the `photos` storage must stay in the project. The old code i
 ## Good to know
 
 - Bag numbers look like `26/12/26 NG(1) 10`: date, mill, running number. Whether they restart is a setting (never, daily, monthly, yearly).
+- Production is entered by shift, or once for the whole day. One mill cannot have both on the same date. Type each weight, or just the
+  number of jumbos and their usual weight.
+- Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
+  counted on powder filled, breaking on quartz broken, a salary by calendar days.
+- **After updating the code**, run `setup.sql` again in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
+  the new app is in use: it would bring back old records deleted since.
 - Access: Admin, Can enter data, Can only look, Blocked. The database itself enforces this, not only the screens.
 - Undo works for your own last save, for up to 15 minutes, if nobody changed the same record since. Plant setup lists recent changes.
 - Papers are private. Photos are shrunk before upload; PDFs go up as they are, up to 15 MB. Links to them expire after an hour.
