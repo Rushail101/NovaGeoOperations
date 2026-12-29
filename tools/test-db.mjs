@@ -4,7 +4,7 @@ import { makeDb } from './db.mjs'
 const db = await makeDb()
 const q = async (t, p) => (await db.query(t, p)).rows
 const users = {}
-for (const n of ['boss', 'staff', 'partner', 'stranger']) users[n] = (await q('insert into auth.users (email) values ($1) returning id', [n + '@x.in']))[0].id
+for (const n of ['boss', 'staff', 'partner', 'stranger', 'super']) users[n] = (await q('insert into auth.users (email) values ($1) returning id', [n + '@x.in']))[0].id
 const as = (n) => db.exec(`reset role; set app.uid = '${users[n] || ''}'; set role ${n ? 'authenticated' : 'anon'}`)
 const me = async () => (await q('select * from ng_me()'))[0]
 const no = (p, re) => assert.rejects(p, (e) => re.test(e.message) || assert.fail(e.message))
@@ -114,8 +114,39 @@ await as('boss'); assert.equal(await count('ng_names'), 2); assert.ok((await cal
 await call('ng_link_off'); await db.exec("reset role; set role anon"); await no(call('ng_link_sync', key, null), /no longer valid/)
 await as('staff')
 
+// supervisor: enters everything but pay, corrects only the same day, goes on with daily work on older records
+await as('super'); assert.equal((await me()).role, 'pending'); await as('boss'); await call('ng_set_role', users.super, 'supervisor')
+await call('ng_set_pay', id(), 'Loaders', 'other', 'month', 12000, D(3))
+await as('super'); assert.equal(await count('ng_pay'), 0); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
+const cr = await call('ng_crews'); assert.ok(cr.some((x) => x.who === 'Loaders')); assert.deepEqual(Object.keys(cr[0]).sort(), ['from', 'to', 'who', 'work'])
+for (const [f, ...a] of [['ng_set_pay', id(), 'X', 'other', 'month', 1, D()], ['ng_end_pay', pays[1].id, D()], ['ng_delete_pay', pays[1].id], ['ng_save_settings', J(set)], ['ng_set_role', users.super, 'admin'], ['ng_link_new'], ['ng_link_state']]) await no(call(f, ...a), /not allowed/)
+const s1 = await call('ng_save_shift', D(1), 1, J([row(2, 300, [1000, 1001, 1002, 1003])])); assert.ok(s1)
+const sb = (await q("select id from ng_bags where mill = 2 and no >= 300 order by no")).map((x) => x.id), sh = (await q(`select id from ng_shifts where on_date = '${D(1)}' and shift = 1`))[0].id
+await call('ng_bag_change', sb[0], 990, null); await call('ng_bag_change', sb[0], 1000, null) // same day: free to correct
+const st1 = { id: id(), dir: 'in', date: D(), vehicle: 'TS 5', supplier: 'SSR', gross: 30000, tare: 10000 }, ord = id(), stp = id(), prt = id(), pmv = id(), ppr = id()
+await call('ng_add_truck', J(st1)); await call('ng_add_paper', ppr, st1.id, 'slip', st1.id + '/s.pdf', 's.pdf'); await call('ng_save_order', J({ id: ord, customer: 'C', mesh: '200 mesh', kg: 9000 }))
+await db.exec('reset role'); await db.exec("update ng_stops set end_at = now() where end_at is null"); await as('super')
+await call('ng_save_stop', stp, 2, new Date().toISOString(), null, 'Breakdown', ''); await call('ng_add_part', prt, 'Bearing', '', 'Rack 1', 1, pmv, D(), 5, '')
+await q("insert into storage.objects (bucket_id, name) values ('ng-papers', $1)", [st1.id + '/s.pdf'])
+await db.exec("reset role; set app.uid = ''") // everything becomes a day old
+for (const x of ['ng_bags', 'ng_shifts', 'ng_trucks', 'ng_papers', 'ng_orders', 'ng_stops', 'ng_parts', 'ng_part_moves']) await db.exec(`update ${x} set created_at = created_at - interval '1 day'`)
+await db.exec('delete from ng_stops where end_at is not null'); await db.exec("update ng_stops set start_at = start_at - interval '1 day' where end_at is null")
+await as('super'); const late = /earlier day/
+await no(call('ng_bag_change', sb[0], 5, null), late); await no(call('ng_delete_bag', sb[0]), late); await no(call('ng_delete_shift', sh), /Bags are saved/); await no(call('ng_save_shift', D(1), 1, J([row(2, 320, [], { hours: 3 })])), late)
+await no(call('ng_delete_truck', st1.id), late); await no(call('ng_edit_truck', J({ ...st1, gross: 40000 })), late); await no(call('ng_delete_paper', ppr), late); await no(call('ng_save_order', J({ id: ord, customer: 'C', mesh: '200 mesh', kg: 1 })), late)
+await no(call('ng_delete_stop', stp), late); await no(call('ng_delete_part', prt), late); await no(call('ng_delete_part_move', pmv), late); await no(call('ng_save_part', prt, 'Bearing 2', 'nos', 'Rack 1', 1), late)
+assert.equal((await q('delete from storage.objects where name = $1 returning 1', [st1.id + '/s.pdf'])).length, 0) // nor the file behind the paper
+await call('ng_save_shift', D(1), 1, J([row(2, 320, [1004])])); await call('ng_edit_truck', J({ ...st1, inv: 'B1', bill: 20100 })); await no(call('ng_edit_truck', J({ ...st1, inv: 'B2', bill: 20100 })), late)
+await call('ng_save_part', prt, 'Bearing', 'nos', 'Rack 9', 1); await call('ng_move_part', id(), prt, D(), 'used', 1, 2, '')
+const lb = await call('ng_save_lab', J([{ id: sb[1], white: 95, fe: null, hold: false }])); await no(call('ng_save_lab', J([{ id: sb[1], white: 99, fe: null, hold: false }])), late); await call('ng_undo', lb) // own save, minutes ago
+await call('ng_save_lab', J([{ id: sb[1], white: 95, fe: 0.02, hold: false }])); await call('ng_bag_change', sb[2], null, true); await call('ng_bag_change', sb[2], null, false)
+await no(q("select set_config('ng.undo','on',true); update ng_bags set kg = 1"), /./)
+const lo = { id: id(), dir: 'out', date: D(), vehicle: 'T', order_id: ord, gross: 20000, tare: 18000, bags: [sb[1], sb[2]] }; await call('ng_add_truck', J(lo)); await call('ng_delete_truck', lo.id) // sent today by mistake
+const op = (await q('select start_at, reason from ng_stops where id = $1', [stp]))[0]; await no(call('ng_save_stop', stp, 2, op.start_at, null, 'Other', ''), late); await call('ng_save_stop', stp, 2, op.start_at, new Date().toISOString(), op.reason, 'fixed')
+await as('boss'); await call('ng_bag_change', sb[0], 995, null); await call('ng_delete_truck', st1.id); await as('staff'); await call('ng_bag_change', sb[0], 996, null)
+
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
-await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.equal(await count('ng_bags'), 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
+await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.ok(await count('ng_bags') > 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
 await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)
 await as('stranger'); for (const x of ['ng_pay', 'ng_stops', 'ng_parts', 'ng_part_moves', 'ng_bags', 'ng_trucks', 'ng_papers', 'ng_settings', 'storage.objects']) assert.equal(await count(x), 0)
 await as('staff'); for (const s of ["update ng_bags set kg = 1", "delete from ng_trucks", "update ng_users set role = 'admin'"]) await no(q(s), /permission denied/)

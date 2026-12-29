@@ -42,7 +42,10 @@ The old tables and the `photos` storage must stay in the project. The old code i
   counted on powder filled, breaking on quartz broken, a salary by calendar days.
 - **After updating the code**, run `setup.sql` again in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
   the new app is in use: it would bring back old records deleted since.
-- Access: Admin, Can enter data, Can only look, Blocked. The database itself enforces this, not only the screens.
+- Supervisor: enters production, trucks, stock, orders and lab results, sees no rates or salaries, and corrects only what was saved the same day.
+  Plant setup > Logins makes a login with a username and PIN. Supabase > Authentication > Email > "Confirm email" must be off for that.
+  A forgotten PIN cannot be reset by email: block the old login and make a new one.
+- Access: Admin, Supervisor, Can enter data, Can only look, Blocked. The database itself enforces this, not only the screens.
 - Undo works for your own last save, for up to 15 minutes, if nobody changed the same record since. Plant setup lists recent changes.
 - Papers are private. Photos are shrunk before upload; PDFs go up as they are, up to 15 MB. Links to them expire after an hour.
 - It needs a connection to save. If the signal drops, nothing is lost from the form: press save again.
@@ -50,7 +53,7 @@ The old tables and the `photos` storage must stay in the project. The old code i
 
 ## For developers
 
-Logins without an @ are old usernames; they are stored as `name@ops.local`, so they cannot receive a forgot-password email.
+Logins without an @ are usernames; they are stored as `name@ops.local`, so they cannot receive a forgot-password email.
 
 `src/main.js` screens and actions, `src/api.js` Supabase and files, `src/style.css`, `setup.sql` tables, rules and functions.
 All writes go through the `ng_` functions; the app cannot write to tables directly.

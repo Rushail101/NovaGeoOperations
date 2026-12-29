@@ -24,30 +24,42 @@ const newer = (table, ...order) => all(table, ...order).catch((e) => { if (/sche
 const n = (v) => (v == null ? '' : Number(v)), s = (v) => v ?? ''
 
 export async function load(admin) {
-  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, users, log] = await Promise.all([
+  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, crews, users, log] = await Promise.all([
     sb.from('ng_settings').select('*').single().then(ok), all('ng_orders', 'created_at'), all('ng_trucks', 'on_date', 'created_at'), all('ng_papers', 'created_at'),
     all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), newer('ng_pay', 'from_date'), newer('ng_breaking', 'on_date', 'shift'),
     newer('ng_stops', 'start_at'), newer('ng_parts', 'name'), newer('ng_part_moves', 'on_date', 'created_at'), newer('ng_names', 'name'),
+    rpc('ng_crews').catch((e) => { if (/could not find|schema cache|does not exist/i.test(e.message)) return null; throw e }),
     admin ? all('ng_users', 'created_at') : [],
     admin ? sb.from('ng_log').select('id, at, who, tbl, op, old, new, undone').order('id', { ascending: false }).limit(60).then(ok) : [],
   ])
-  const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
+  const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, at: x.created_at, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
   return {
     ops: set.operators, mesh: set.meshes, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date,
-    orders: orders.map((x) => ({ id: x.id, no: x.no, cust: x.customer, mesh: x.mesh, kg: +x.kg, white: n(x.min_white), fe: n(x.max_fe), due: s(x.due), closed: x.closed })),
+    orders: orders.map((x) => ({ id: x.id, no: x.no, cust: x.customer, mesh: x.mesh, kg: +x.kg, white: n(x.min_white), fe: n(x.max_fe), due: s(x.due), closed: x.closed, at: x.created_at })),
     in: tr.filter((x) => x.dir === 'in'), out: tr.filter((x) => x.dir === 'out'), papers,
-    shifts: shifts.map((x) => ({ id: x.id, date: x.on_date, shift: x.shift, m: x.mill, op: s(x.operator), hours: +x.hours, feed: +x.feed_kg, down: +x.down_h, why: s(x.why), kwh: n(x.kwh) })),
+    shifts: shifts.map((x) => ({ id: x.id, date: x.on_date, shift: x.shift, m: x.mill, op: s(x.operator), hours: +x.hours, feed: +x.feed_kg, down: +x.down_h, why: s(x.why), kwh: n(x.kwh), at: x.created_at })),
     bags: bags.map((x) => ({ id: x.id, m: x.mill, n: x.no, old: s(x.old_no), date: x.on_date, shift: x.shift, kg: +x.kg, mesh: x.mesh, st: x.status, white: n(x.white), fe: n(x.fe), truck: x.truck_id, at: x.created_at })),
     moves: moves.map((x) => ({ id: x.id, date: x.on_date, kind: x.kind, qty: x.qty, note: s(x.note), at: x.created_at })),
-    stops: stops && stops.map((x) => ({ id: x.id, m: x.mill, from: x.start_at, to: x.end_at, why: x.reason, note: s(x.note) })),
-    parts: parts && pmoves && parts.map((x) => { const mv = pmoves.filter((y) => y.part_id === x.id).map((y) => ({ id: y.id, date: y.on_date, kind: y.kind, qty: +y.qty, m: y.mill, note: s(y.note) })); return { id: x.id, name: x.name, unit: x.unit, place: s(x.place), low: +x.low, mv, left: Math.round(mv.reduce((a, y) => a + (y.kind === 'used' ? -y.qty : y.qty), 0) * 100) / 100 } }),
+    stops: stops && stops.map((x) => ({ id: x.id, m: x.mill, from: x.start_at, to: x.end_at, why: x.reason, note: s(x.note), at: x.created_at })),
+    parts: parts && pmoves && parts.map((x) => { const mv = pmoves.filter((y) => y.part_id === x.id).map((y) => ({ id: y.id, date: y.on_date, kind: y.kind, qty: +y.qty, m: y.mill, note: s(y.note), at: y.created_at })); return { id: x.id, name: x.name, unit: x.unit, place: s(x.place), low: +x.low, at: x.created_at, mv, left: Math.round(mv.reduce((a, y) => a + (y.kind === 'used' ? -y.qty : y.qty), 0) * 100) / 100 } }),
     pay: pay && breaking && pay.map((x) => ({ id: x.id, who: x.who, work: x.work, basis: x.basis, rate: +x.rate, from: x.from_date, to: x.to_date })),
     brk: (breaking || []).map((x) => ({ date: x.on_date, shift: x.shift, who: x.who, kg: +x.kg })),
-    names, users, log,
+    crews: crews ?? (pay || []), roles: crews !== null, names, users, log,
   }
 }
 // Everything the finance app needs to reach this database, in one line to copy
 export const linkCode = (k) => 'NG1.' + btoa(JSON.stringify({ u: url, a: key, k }))
+// Makes a login with a username and PIN on a separate connection, so the admin stays signed in
+export async function newLogin(name, user, pin) {
+  const c = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'ng-new-login' } })
+  const { data, error } = await c.auth.signUp({ email: `${user}@ops.local`, password: pin, options: { data: { name } } })
+  if (error) throw new Error(/already/i.test(error.message) ? `The username ${user} is taken. Choose another.` : /weak|password/i.test(error.message) ? 'Supabase did not accept this PIN. Use a longer one.' : nice(error).message)
+  // With "Confirm email" on, Supabase hides a taken name and waits for an email that a username cannot receive
+  if (!data.session) throw new Error('Supabase is asking for an email confirmation. Turn it off first: Supabase, Authentication, Sign In / Providers, Email, Confirm email. Then try another username.')
+  const me = ok(await c.rpc('ng_me', { p_name: name }))
+  await c.auth.signOut({ scope: 'local' }).catch(() => {})
+  return me.id
+}
 export const rpc = async (fn, args) => ok(await sb.rpc(fn, args))
 
 // ---------- files ----------

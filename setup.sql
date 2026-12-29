@@ -8,7 +8,7 @@ do $$ begin if to_regclass('public.bank_txns') is not null then raise exception 
 create table if not exists ng_users (
   id uuid primary key references auth.users(id) on delete cascade,
   email text, name text,
-  role text not null default 'pending' check (role in ('admin','entry','view','pending','blocked')),
+  role text not null default 'pending' check (role in ('admin','entry','supervisor','view','pending','blocked')),
   created_at timestamptz not null default now()
 );
 create table if not exists ng_settings (
@@ -60,6 +60,8 @@ create table if not exists ng_bags (
   check ((status = 'sent') = (truck_id is not null))
 );
 -- For a project where an earlier version of this file was already run
+alter table ng_users drop constraint if exists ng_users_role_check;
+alter table ng_users add constraint ng_users_role_check check (role in ('admin','entry','supervisor','view','pending','blocked'));
 alter table ng_papers add column if not exists bucket text not null default 'ng-papers' check (bucket in ('ng-papers','photos'));
 alter table ng_papers drop constraint if exists ng_papers_kind_check;
 alter table ng_papers add constraint ng_papers_kind_check check (kind in ('slip','invoice','eway','pass','other'));
@@ -138,8 +140,27 @@ create index if not exists ng_log_tx on ng_log (tx);
 
 -- ================= Who may do what =================
 create or replace function ng_can(p text) returns boolean language sql stable security definer set search_path = public as $$
-  select exists (select 1 from ng_users where id = auth.uid() and (role = 'admin' or (p = 'entry' and role = 'entry') or (p = 'view' and role in ('entry','view'))))
+  select exists (select 1 from ng_users where id = auth.uid() and (role = 'admin' or (p = 'entry' and role in ('entry','supervisor')) or (p = 'view' and role in ('entry','supervisor','view'))
+    or (p = 'pay' and role in ('entry','view')) or (p = 'old' and role = 'entry')))
 $$;
+-- A supervisor corrects only what was saved today. Daily work on older records stays possible: loading or setting aside a bag,
+-- its first lab result, marking a mill as running again, missing paper numbers of a truck, and where a part is kept.
+create or replace function ng_guard() returns trigger language plpgsql security definer set search_path = public as $$
+declare a jsonb := to_jsonb(old); b jsonb; free text[] := '{}'; k text;
+begin
+  if not exists (select 1 from ng_users where id = auth.uid() and role = 'supervisor') or coalesce(current_setting('ng.undo', true), '') = 'on'
+     or (old.created_at at time zone 'Asia/Kolkata')::date = ng_today() then return case when tg_op = 'DELETE' then old else new end; end if;
+  if tg_op = 'UPDATE' then
+    b := to_jsonb(new);
+    free := case tg_table_name when 'ng_bags' then array['status','truck_id'] when 'ng_parts' then array['place'] else free end;
+    foreach k in array case tg_table_name when 'ng_bags' then array['white','fe'] when 'ng_trucks' then array['inv_no','eway_no','pass_no','bill_kg'] when 'ng_stops' then array['end_at'] else array[]::text[] end loop
+      if a->k = 'null' then free := free || k; end if;
+    end loop;
+    if tg_table_name = 'ng_stops' and a->'end_at' = 'null' then free := free || array['note']; end if;
+    if a - free = b - free then return new; end if;
+  end if;
+  raise exception 'This was saved on an earlier day. Only the admin can change it.';
+end $$;
 create or replace function ng_need(p text) returns void language plpgsql stable security definer set search_path = public as $$
 begin if not ng_can(p) then raise exception 'Your login is not allowed to do this'; end if; end $$;
 create or replace function ng_today() returns date language sql stable as $$ select (now() at time zone 'Asia/Kolkata')::date $$;
@@ -183,12 +204,20 @@ do $$ declare t text; begin
   end loop;
 end $$;
 
+do $$ declare t text; begin
+  foreach t in array array['ng_orders','ng_trucks','ng_papers','ng_shifts','ng_bags','ng_moves','ng_jobs','ng_breaking','ng_stops','ng_parts','ng_part_moves'] loop
+    execute format('drop trigger if exists ng_guarded on %I', t);
+    execute format('create trigger ng_guarded before update or delete on %I for each row execute function ng_guard()', t);
+  end loop;
+end $$;
+
 -- Takes back one save: your own, within 15 minutes, and only if nobody changed the same records since.
 create or replace function ng_undo(p_tx bigint) returns void language plpgsql security definer set search_path = public as $$
 declare r ng_log; cur jsonb; cols text; n int := 0;
 begin
   perform ng_need('entry');
   perform pg_advisory_xact_lock(724002);
+  perform set_config('ng.undo', 'on', true);
   for r in select * from ng_log where tx = p_tx and by_id = auth.uid() and not undone and at > now() - interval '15 minutes'
             and tbl not in ('ng_users','ng_papers') order by id desc loop
     n := n + 1;
@@ -202,6 +231,7 @@ begin
     end if;
     update ng_log set undone = true where id = r.id;
   end loop;
+  perform set_config('ng.undo', '', true);
   if n = 0 then raise exception 'Nothing to undo'; end if;
 end $$;
 
@@ -254,7 +284,7 @@ end $$;
 create or replace function ng_set_pay(p_id uuid, p_who text, p_work text, p_basis text, p_rate numeric, p_from date) returns bigint language plpgsql security definer set search_path = public as $$
 declare w text := trim(p_who);
 begin
-  perform ng_need('entry');
+  perform ng_need('entry'); perform ng_need('pay');
   perform pg_advisory_xact_lock(724004);
   select who into w from ng_pay where lower(who) = lower(trim(p_who)) limit 1;
   w := coalesce(w, trim(p_who));
@@ -266,13 +296,16 @@ begin
 end $$;
 create or replace function ng_end_pay(p_id uuid, p_to date) returns bigint language plpgsql security definer set search_path = public as $$
 begin
-  perform ng_need('entry');
+  perform ng_need('entry'); perform ng_need('pay');
   if p_to < (select from_date from ng_pay where id = p_id) then raise exception 'The last day is before this pay started'; end if;
   update ng_pay set to_date = p_to where id = p_id;
   return txid_current();
 end $$;
 create or replace function ng_delete_pay(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
-begin perform ng_need('entry'); delete from ng_pay where id = p_id; return txid_current(); end $$;
+begin perform ng_need('entry'); perform ng_need('pay'); delete from ng_pay where id = p_id; return txid_current(); end $$;
+-- Who works when, without any amounts: enough to pick the crew on a shift
+create or replace function ng_crews() returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin perform ng_need('view'); return (select coalesce(jsonb_agg(jsonb_build_object('who', who, 'work', work, 'from', from_date, 'to', to_date) order by who), '[]') from ng_pay); end $$;
 create or replace function ng_delete_shift(p_id uuid) returns bigint language plpgsql security definer set search_path = public as $$
 begin
   perform ng_need('entry');
@@ -485,13 +518,13 @@ do $$ declare t text; begin
     execute format('grant select on %I to authenticated', t);
     execute format('drop policy if exists ng_read on %I', t);
     execute format('create policy ng_read on %I for select to authenticated using (%s)', t,
-      case t when 'ng_users' then '(id = (select auth.uid())) or (select ng_can(''admin''))' when 'ng_log' then '(select ng_can(''admin''))' else '(select ng_can(''view''))' end);
+      case t when 'ng_users' then '(id = (select auth.uid())) or (select ng_can(''admin''))' when 'ng_log' then '(select ng_can(''admin''))' when 'ng_pay' then '(select ng_can(''pay''))' else '(select ng_can(''view''))' end);
   end loop;
 end $$;
 do $$ declare f regprocedure; begin
   for f in select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'public' and p.proname like 'ng\_%' loop
     execute format('revoke execute on function %s from public, anon, authenticated', f);
-    if f::text !~ '^ng_(need|log_row|run|mill_hours|part_left)\(' then execute format('grant execute on function %s to authenticated', f); end if;
+    if f::text !~ '^ng_(need|log_row|guard|run|mill_hours|part_left)\(' then execute format('grant execute on function %s to authenticated', f); end if;
   end loop;
 end $$;
 grant execute on function ng_link_sync(text, jsonb) to anon, authenticated;
@@ -506,6 +539,7 @@ drop policy if exists ng_papers_delete on storage.objects;
 create policy ng_papers_read on storage.objects for select to authenticated using (bucket_id = 'ng-papers' and public.ng_can('view'));
 -- Papers of the old app stay where they are; everyone who may use this app can open them
 drop policy if exists ng_old_papers_read on storage.objects;
-create policy ng_old_papers_read on storage.objects for select to authenticated using (bucket_id = 'photos' and public.ng_can('view') and exists (select 1 from public.ng_papers p where p.bucket = 'photos' and p.path = name));
+create policy ng_old_papers_read on storage.objects for select to authenticated using (bucket_id = 'photos' and public.ng_can('view') and exists (select 1 from public.ng_papers p where p.bucket = 'photos' and p.path = objects.name));
 create policy ng_papers_add on storage.objects for insert to authenticated with check (bucket_id = 'ng-papers' and public.ng_can('entry'));
-create policy ng_papers_delete on storage.objects for delete to authenticated using (bucket_id = 'ng-papers' and public.ng_can('entry'));
+create policy ng_papers_delete on storage.objects for delete to authenticated using (bucket_id = 'ng-papers' and public.ng_can('entry')
+  and (public.ng_can('old') or not exists (select 1 from public.ng_papers p where p.path = objects.name))); -- a supervisor removes a file only after its paper
