@@ -145,6 +145,22 @@ const lo = { id: id(), dir: 'out', date: D(), vehicle: 'T', order_id: ord, gross
 const op = (await q('select start_at, reason from ng_stops where id = $1', [stp]))[0]; await no(call('ng_save_stop', stp, 2, op.start_at, null, 'Other', ''), late); await call('ng_save_stop', stp, 2, op.start_at, new Date().toISOString(), op.reason, 'fixed')
 await as('boss'); await call('ng_bag_change', sb[0], 995, null); await call('ng_delete_truck', st1.id); await as('staff'); await call('ng_bag_change', sb[0], 996, null)
 
+// logins: only an admin sees, changes or removes them; PINs work, stay out of the log, and never touch email logins or admins
+await db.exec("reset role"); const mkU = async (m) => { const i = (await q('insert into auth.users (email, pw) values ($1, $2) returning id', [m, 'x']))[0].id; await q("insert into auth.identities (user_id, identity_data) values ($1, $2)", [i, J({ email: m, sub: i })]); await q('insert into auth.sessions (user_id) values ($1)', [i]); return i }
+users.ram = await mkU('ram@ops.local'); users.sita = await mkU('sita@ops.local'); await as('ram'); await me(); await as('sita'); await me()
+for (const n of ['super', 'staff', 'partner', 'ram']) { await as(n); for (const [f, ...z] of [['ng_logins'], ['ng_login_pin', users.sita], ['ng_save_login', users.sita, 'S', null, '999888', 'admin'], ['ng_remove_login', users.sita]]) await no(call(f, ...z), /not allowed/); await no(q('select * from ng_pins'), /permission denied/) }
+await as('boss'); await call('ng_save_login', users.ram, 'Ram', null, '482913', 'supervisor'); await call('ng_save_login', users.ram, 'Ram K', 'Ram.K', null, 'supervisor')
+const lg = (await call('ng_logins')).find((x) => x.id === users.ram); assert.deepEqual([lg.name, lg.email, lg.role, lg.pin], ['Ram K', 'ram.k@ops.local', 'supervisor', true]); assert.equal(await call('ng_login_pin', users.ram), '482913')
+await no(call('ng_save_login', users.ram, 'R', 'sita', null, 'supervisor'), /taken/); await no(call('ng_save_login', users.ram, 'R', 'a b', null, 'supervisor'), /Username/); await no(call('ng_save_login', users.ram, 'R', null, '123', 'supervisor'), /6 digits/)
+await no(call('ng_save_login', users.partner, 'P', null, '482913', 'view'), /with an email/); await no(call('ng_save_login', users.boss, 'B', null, null, 'view'), /My login/); await no(call('ng_remove_login', users.boss), /your own/)
+assert.ok(!J(await q("select * from ng_log")).includes('482913'))
+await db.exec('reset role'); const chk = (await q("select encrypted_password = extensions.crypt('482913', encrypted_password) ok, encrypted_password like '%482913%' plain from auth.users where id = $1", [users.ram]))[0]; assert.deepEqual(chk, { ok: true, plain: false })
+assert.equal((await q("select identity_data->>'email' e from auth.identities where user_id = $1", [users.ram]))[0].e, 'ram.k@ops.local'); assert.equal((await q('select 1 from auth.sessions where user_id = $1', [users.ram])).length, 0)
+await db.exec(`create table old_profiles (id uuid references auth.users(id)); insert into old_profiles values ('${users.sita}')`) // an older table still points at this login
+await as('boss'); await call('ng_remove_login', users.ram); await call('ng_remove_login', users.sita); assert.ok(!(await call('ng_logins')).some((x) => /Ram|sita/i.test(x.name + x.email)))
+await as('sita'); assert.equal((await me()).role, 'blocked'); assert.equal(await count('ng_bags'), 0)
+await db.exec('reset role'); assert.equal((await q("select 1 from auth.users where email in ('ram.k@ops.local', 'sita@ops.local')")).length, 0); await as('staff')
+
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
 await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.ok(await count('ng_bags') > 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)
 await no(call('ng_add_move', id(), D(), 'in', 5, ''), /not allowed/); await no(q("insert into storage.objects (bucket_id, name) values ('ng-papers', 'b')"), /row-level/)

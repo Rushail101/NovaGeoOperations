@@ -188,6 +188,72 @@ begin
   return txid_current();
 end $$;
 
+-- ================= Logins with a username and PIN (admin only) =================
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
+-- PINs an admin has set, so the admin can look them up. Nobody can read this table directly, and it is not in the change log.
+create table if not exists ng_pins (id uuid primary key references ng_users(id) on delete cascade, pin text not null, set_at timestamptz not null default now());
+alter table ng_pins enable row level security;
+revoke all on ng_pins from anon, authenticated;
+-- Stops here with a clear error if this project does not let its owner manage logins
+update auth.users set encrypted_password = encrypted_password, email = email where false;
+update auth.identities set identity_data = identity_data where false;
+delete from auth.sessions where false;
+
+create or replace function ng_logins() returns jsonb language plpgsql stable security definer set search_path = public as $$
+begin
+  perform ng_need('admin');
+  return (select coalesce(jsonb_agg(jsonb_build_object('id', u.id, 'name', u.name, 'email', a.email, 'role', u.role, 'pin', p.id is not null, 'last', a.last_sign_in_at) order by u.created_at), '[]')
+            from ng_users u join auth.users a on a.id = u.id left join ng_pins p on p.id = u.id where a.email not like 'removed-%@ops.local');
+end $$;
+create or replace function ng_login_pin(p_id uuid) returns text language plpgsql stable security definer set search_path = public as $$
+begin perform ng_need('admin'); return (select pin from ng_pins where id = p_id); end $$;
+-- p_user and p_pin: null leaves them as they are. A new username or PIN signs the person out everywhere.
+create or replace function ng_save_login(p_id uuid, p_name text, p_user text, p_pin text, p_role text) returns bigint language plpgsql security definer set search_path = public, extensions as $$
+declare m text; r text; want text := lower(trim(p_user)) || '@ops.local';
+begin
+  perform ng_need('admin');
+  if p_id = auth.uid() then raise exception 'Your own login is changed under My login'; end if;
+  select a.email, u.role into m, r from auth.users a join ng_users u on u.id = a.id where a.id = p_id for update of a;
+  if not found then raise exception 'This login no longer exists'; end if;
+  if coalesce(trim(p_name), '') = '' then raise exception 'Enter the name'; end if;
+  if p_user is not null or p_pin is not null then
+    if m not like '%@ops.local' then raise exception 'This person signs in with an email and sets their own password'; end if;
+    if r = 'admin' then raise exception 'Another admin changes their own username and PIN'; end if;
+  end if;
+  if p_user is not null and want <> m then
+    if lower(trim(p_user)) !~ '^[a-z0-9][a-z0-9._-]{2,29}$' or want like 'removed-%' then raise exception 'Username: 3 or more letters or numbers, no spaces'; end if;
+    if exists (select 1 from auth.users where lower(email) = want and id <> p_id) then raise exception 'The username % is taken. Choose another.', lower(trim(p_user)); end if;
+    update auth.users set email = want, updated_at = now() where id = p_id;
+    update auth.identities set identity_data = jsonb_set(coalesce(identity_data, '{}'), '{email}', to_jsonb(want)), updated_at = now() where user_id = p_id and provider = 'email';
+    delete from auth.sessions where user_id = p_id;
+  end if;
+  if p_pin is not null then
+    if length(p_pin) not between 6 and 72 or p_pin ~ '\s' then raise exception 'The PIN needs at least 6 digits'; end if;
+    update auth.users set encrypted_password = crypt(p_pin, gen_salt('bf', 10)), updated_at = now() where id = p_id;
+    insert into ng_pins (id, pin) values (p_id, p_pin) on conflict (id) do update set pin = excluded.pin, set_at = now();
+    delete from auth.sessions where user_id = p_id;
+  end if;
+  update ng_users set name = trim(p_name), role = p_role, email = (select email from auth.users where id = p_id) where id = p_id;
+  return txid_current();
+end $$;
+-- What the person entered stays. Where older tables still point at the login, it is emptied and locked instead of deleted.
+create or replace function ng_remove_login(p_id uuid) returns bigint language plpgsql security definer set search_path = public, extensions as $$
+begin
+  perform ng_need('admin');
+  if p_id = auth.uid() then raise exception 'You cannot remove your own login'; end if;
+  begin
+    delete from auth.users where id = p_id;
+  exception when foreign_key_violation then
+    delete from ng_pins where id = p_id;
+    update auth.users set email = 'removed-' || p_id || '@ops.local', encrypted_password = crypt(gen_random_uuid()::text, gen_salt('bf', 10)), updated_at = now() where id = p_id;
+    update auth.identities set identity_data = jsonb_set(coalesce(identity_data, '{}'), '{email}', to_jsonb('removed-' || p_id || '@ops.local')), updated_at = now() where user_id = p_id and provider = 'email';
+    delete from auth.sessions where user_id = p_id;
+    update ng_users set role = 'blocked', email = 'removed-' || p_id || '@ops.local' where id = p_id;
+  end;
+  return txid_current();
+end $$;
+
 -- ================= Change log =================
 create or replace function ng_log_row() returns trigger language plpgsql security definer set search_path = public as $$
 begin

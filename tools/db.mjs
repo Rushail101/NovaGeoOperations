@@ -5,7 +5,9 @@ import { pgcrypto } from '@electric-sql/pglite/contrib/pgcrypto'
 export async function makeDb(before) {
   const db = new PGlite({ extensions: { pgcrypto } })
   await db.exec(`create role anon; create role authenticated; create role service_role;
-    create schema auth; create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, pw text, raw_user_meta_data jsonb, created_at timestamptz default now());
+    create schema auth; create table auth.users (id uuid primary key default gen_random_uuid(), email text unique, pw text, raw_user_meta_data jsonb, encrypted_password text, last_sign_in_at timestamptz, updated_at timestamptz, created_at timestamptz default now());
+    create table auth.identities (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users(id) on delete cascade, provider text default 'email', identity_data jsonb, updated_at timestamptz);
+    create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users(id) on delete cascade);
     create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('app.uid', true), '')::uuid $$;
     grant usage on schema auth to anon, authenticated; grant execute on function auth.uid() to anon, authenticated;
     create schema storage; create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);

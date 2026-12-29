@@ -19,7 +19,7 @@ The old tables and the `photos` storage must stay in the project. The old code i
 2. Render > New > Static Site > this repository. Build command `npm install && npm run build`, publish directory `dist`. Environment variables:
    `VITE_SUPABASE_URL` (project URL) and `VITE_SUPABASE_ANON_KEY` (publishable or anon key, never the secret or service_role key).
 3. Supabase > Authentication > URL Configuration: Site URL and Redirect URLs = the address of the site, or the emailed links open the wrong page.
-4. Open the app and choose Create account at once. **The first account becomes the admin.** Everyone after that waits for approval in Plant setup.
+4. Open the app and choose Create account at once. **The first account becomes the admin.** Everyone after that waits for approval under Logins.
 
 ## First entries, in this order
 
@@ -40,11 +40,11 @@ The old tables and the `photos` storage must stay in the project. The old code i
   shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
 - Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
   counted on powder filled, breaking on quartz broken, a salary by calendar days.
-- **After updating the code**, run `setup.sql` again in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
+- **After updating the code**, run the newest file in `updates/`, or `setup.sql` again, in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
   the new app is in use: it would bring back old records deleted since.
 - Supervisor: enters production, trucks, stock, orders and lab results, sees no rates or salaries, and corrects only what was saved the same day.
-  Plant setup > Logins makes a login with a username and PIN. Supabase > Authentication > Email > "Confirm email" must be off for that.
-  A forgotten PIN cannot be reset by email: block the old login and make a new one.
+  Logins (admins only) adds, changes and removes usernames and PINs, and shows the PINs an admin has set. Supabase > Authentication > Email >
+  "Confirm email" must be off to add one. PINs are readable by admins of this app and by whoever can open the Supabase project.
 - Access: Admin, Supervisor, Can enter data, Can only look, Blocked. The database itself enforces this, not only the screens.
 - Undo works for your own last save, for up to 15 minutes, if nobody changed the same record since. Plant setup lists recent changes.
 - Papers are private. Photos are shrunk before upload; PDFs go up as they are, up to 15 MB. Links to them expire after an hour.
