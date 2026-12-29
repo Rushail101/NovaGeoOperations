@@ -160,6 +160,15 @@ await db.exec(`create table old_profiles (id uuid references auth.users(id)); in
 await as('boss'); await call('ng_remove_login', users.ram); await call('ng_remove_login', users.sita); assert.ok(!(await call('ng_logins')).some((x) => /Ram|sita/i.test(x.name + x.email)))
 await as('sita'); assert.equal((await me()).role, 'blocked'); assert.equal(await count('ng_bags'), 0)
 await db.exec('reset role'); assert.equal((await q("select 1 from auth.users where email in ('ram.k@ops.local', 'sita@ops.local')")).length, 0); await as('staff')
+// Adding a login: only admins, ready to sign in, and undone whole when something is wrong
+{ const id = crypto.randomUUID(), add = (o = {}) => { const x = { id, n: 'Pawan', u: 'Pawan', p: '100104', r: 'supervisor', ...o }; return call('ng_add_login', x.id, x.n, x.u, x.p, x.r) }
+  await as('staff'); await assert.rejects(add())
+  await as('boss'); for (const o of [{ n: ' ' }, { u: 'a b' }, { u: null }, { p: '123' }, { p: null }, { r: 'admin' }, { r: null }]) await assert.rejects(add(o))
+  await add(); await assert.rejects(add({ id: crypto.randomUUID() }), /taken/)
+  const l = (await call('ng_logins')).find((x) => x.id === id); assert.deepEqual([l.name, l.email, l.role, l.pin], ['Pawan', 'pawan@ops.local', 'supervisor', true])
+  await db.exec('reset role'); const a = (await q('select *, encrypted_password = extensions.crypt(\'100104\', encrypted_password) good from auth.users where id = $1', [id]))[0]
+  assert.ok(a.good && a.email_confirmed_at && a.confirmation_token === '' && a.recovery_token === '' && a.email_change === '')
+  await as('boss'); await call('ng_remove_login', id); await as('staff') }
 
 // a partner may look but not change; strangers and signed-out visitors see nothing; nobody writes to tables directly
 await as('partner'); await no(call('ng_save_part', id(), 'x', '', '', 0), /not allowed/); await no(call('ng_delete_stop', st), /not allowed/); assert.ok(await count('ng_bags') > 5); assert.equal(await count('ng_log'), 0); assert.equal(await count('ng_users'), 1)

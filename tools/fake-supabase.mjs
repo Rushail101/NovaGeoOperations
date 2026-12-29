@@ -15,7 +15,7 @@ async function handle(req, body) {
   const J = () => JSON.parse(body.toString() || '{}')
   if (p === '/test/fail') { failUploads = u.searchParams.get('on') === '1'; return [200, {}] }
   if (p === '/test/files') return [200, [...files].map(([k, v]) => ({ k, type: v.type, size: v.data.length }))]
-  if (p === '/auth/v1/signup') { const { email, password, data } = J(); try { return [200, session((await db.query('insert into auth.users (email, pw, raw_user_meta_data) values ($1,$2,$3) returning *', [email, password, data])).rows[0])] } catch { return [422, { msg: 'User already registered' }] } }
+  if (p === '/auth/v1/signup') { const { email, password, data } = J(); if (/@ops\.local$/.test(email)) return [400, { error_code: 'email_address_invalid', msg: `Email address "${email}" is invalid` }]; try { return [200, session((await db.query('insert into auth.users (email, pw, raw_user_meta_data) values ($1,$2,$3) returning *', [email, password, data])).rows[0])] } catch { return [422, { msg: 'User already registered' }] } }
   if (p === '/auth/v1/token') { const { email, password } = J(); const r = (await db.query('select * from auth.users where email=$1 and case when encrypted_password is null then pw=$2 else encrypted_password = extensions.crypt($2, encrypted_password) end', [email, password])).rows[0]; if (r) await db.query('update auth.users set last_sign_in_at = now() where id = $1', [r.id]); return r ? [200, session(r)] : [400, { error_code: 'invalid_credentials', msg: 'Invalid login credentials' }] }
   if (p === '/auth/v1/user' && req.method === 'PUT') { await db.query('update auth.users set pw=$2, encrypted_password=null where id=$1', [uid, J().password]); return [200, { id: uid }] }
   if (p === '/auth/v1/logout') return [204]

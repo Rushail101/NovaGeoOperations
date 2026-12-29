@@ -50,17 +50,6 @@ export async function load(admin) {
 }
 // Everything the finance app needs to reach this database, in one line to copy
 export const linkCode = (k) => 'NG1.' + btoa(JSON.stringify({ u: url, a: key, k }))
-// Makes a login with a username and PIN on a separate connection, so the admin stays signed in
-export async function newLogin(name, user, pin) {
-  const c = createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'ng-new-login' } })
-  const { data, error } = await c.auth.signUp({ email: `${user}@ops.local`, password: pin, options: { data: { name } } })
-  if (error) throw new Error(/already/i.test(error.message) ? `The username ${user} is taken. Choose another.` : /weak|password/i.test(error.message) ? 'Supabase did not accept this PIN. Use a longer one.' : nice(error).message)
-  // With "Confirm email" on, Supabase hides a taken name and waits for an email that a username cannot receive
-  if (!data.session) throw new Error('Supabase is asking for an email confirmation. Turn it off first: Supabase, Authentication, Sign In / Providers, Email, Confirm email. Then try another username.')
-  const me = ok(await c.rpc('ng_me', { p_name: name }))
-  await c.auth.signOut({ scope: 'local' }).catch(() => {})
-  return me.id
-}
 export const rpc = async (fn, args) => ok(await sb.rpc(fn, args))
 
 // ---------- files ----------

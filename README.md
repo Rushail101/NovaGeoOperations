@@ -40,11 +40,11 @@ The old tables and the `photos` storage must stay in the project. The old code i
   shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
 - Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
   counted on powder filled, breaking on quartz broken, a salary by calendar days.
-- **After updating the code**, run the newest file in `updates/`, or `setup.sql` again, in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
+- **After updating the code**, run the files in `updates/` you have not run yet, oldest first, or `setup.sql` again, in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
   the new app is in use: it would bring back old records deleted since.
 - Supervisor: enters production, trucks, stock, orders and lab results, sees no rates or salaries, and corrects only what was saved the same day.
-  Logins (admins only) adds, changes and removes usernames and PINs, and shows the PINs an admin has set. Supabase > Authentication > Email >
-  "Confirm email" must be off to add one. PINs are readable by admins of this app and by whoever can open the Supabase project.
+  Logins (admins only) adds, changes and removes usernames and PINs, and shows the PINs an admin has set. The function `ng_add_login` writes them
+  to the database directly, because Supabase refuses to sign up addresses like `name@ops.local`. PINs are readable by admins of this app and by whoever can open the Supabase project.
 - Access: Admin, Supervisor, Can enter data, Can only look, Blocked. The database itself enforces this, not only the screens.
 - Undo works for your own last save, for up to 15 minutes, if nobody changed the same record since. Plant setup lists recent changes.
 - Papers are private. Photos are shrunk before upload; PDFs go up as they are, up to 15 MB. Links to them expire after an hour.
