@@ -38,6 +38,8 @@ The old tables and the `photos` storage must stay in the project. The old code i
   (`ng_link_sync`) that gives truck weights and monthly tonnes and takes supplier and customer names. Disconnect or a new code cuts the old one.
 - Ball mills: mark a mill down with the reason (lining change, maintenance, power cut...) and running when it starts. The same stop typed in the
   shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
+- Reports: trucks in and out, production, stock, orders, lab, mill stops, spare parts and labour, for a month, quarter or financial year (April to
+  March), with a filter for the supplier, customer, mill, mesh size or part. They download for Excel (CSV) or print to PDF. Supervisors do not get Labour.
 - Labour: every person or crew is paid per tonne or by monthly salary, from a date. A change keeps earlier months as they were. Operating is
   counted on powder filled, breaking on quartz broken, a salary by calendar days.
 - **After updating the code**, run the files in `updates/` you have not run yet, oldest first, or `setup.sql` again, in Supabase. It adds what is new and keeps the data. Never re-run `transfer.sql` once
