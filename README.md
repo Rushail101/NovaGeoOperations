@@ -42,6 +42,8 @@ The old tables and the `photos` storage must stay in the project. The old code i
   trucks and their papers, stock, parts, lab, orders, stops) on the device (`src/offline.js`). They are sent in order when the connection is back.
   Every entry has its own number (`ng_sync`, table `ng_done`), so one that is sent twice is saved once. One the database refuses stays in the
   waiting list with the reason. Corrections, deletions, pay and logins need internet. The first sign-in on a device needs it too.
+- Android app: `android/` shows the hosted app and adds the camera, downloads, printing and the Back button (`window.NovaApp`). It updates by itself
+  with every deploy; build a new APK (`android/build.sh`) only when something in `android/` changes, and sign it with the same key.
 - Reports: trucks in and out, production, stock, orders, lab, mill stops, spare parts and labour, for a month, quarter or financial year (April to
   March), with a filter for the supplier, customer, mill, mesh size or part. They download for Excel (CSV) or print to PDF. "Get report" on each
   page opens the same reports for that page, with a detailed list on its own. Supervisors do not get Labour.
