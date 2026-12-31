@@ -2,11 +2,14 @@
 import { createClient } from '@supabase/supabase-js'
 const url = import.meta.env.VITE_SUPABASE_URL, key = import.meta.env.VITE_SUPABASE_ANON_KEY
 export const configured = !!(url && key)
-export const sb = configured ? createClient(url, key) : null
+// A weak line can leave a request hanging. Then it counts as no connection, and the entry waits on the device.
+const patient = (u, o = {}) => fetch(u, o.signal || !AbortSignal.timeout ? o : { ...o, signal: AbortSignal.timeout(/\/storage\//.test(String(u)) ? 90000 : 15000) })
+export const sb = configured ? createClient(url, key, { global: { fetch: patient } }) : null
 const BUCKET = 'ng-papers'
 
-const nice = (e) => new Error(/fetch|network|load failed/i.test(e.message || '') ? 'No connection. Nothing was saved, and what you typed is still here. Try again.' : /check constraint|invalid input|null value/.test(e.message) ? 'Some of the numbers or dates are not possible. Check them and try again.' : e.message)
-const ok = ({ data, error }) => { if (error) throw nice(error); return data }
+const lost = (e, status) => status === 0 || (status >= 502 && status <= 504) || /fetch|network|load failed|abort|timed? ?out/i.test(e.message || '') || e.net === true
+const nice = (e, status) => Object.assign(new Error(lost(e, status) ? 'No connection. Nothing was saved, and what you typed is still here. Try again.' : /check constraint|invalid input|null value/.test(e.message) ? 'Some of the numbers or dates are not possible. Check them and try again.'  : e.message), { net: lost(e, status) })
+const ok = ({ data, error, status }) => { if (error) throw nice(error, status); return data }
 
 // Supabase returns 1,000 rows at a time, so long tables are read page by page
 async function all(table, ...order) {
@@ -24,7 +27,7 @@ const newer = (table, ...order) => all(table, ...order).catch((e) => { if (/sche
 const n = (v) => (v == null ? '' : Number(v)), s = (v) => v ?? ''
 
 export async function load(admin) {
-  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, crews, users, log, logins] = await Promise.all([
+  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, crews, users, log, logins, sync] = await Promise.all([
     sb.from('ng_settings').select('*').single().then(ok), all('ng_orders', 'created_at'), all('ng_trucks', 'on_date', 'created_at'), all('ng_papers', 'created_at'),
     all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), newer('ng_pay', 'from_date'), newer('ng_breaking', 'on_date', 'shift'),
     newer('ng_stops', 'start_at'), newer('ng_parts', 'name'), newer('ng_part_moves', 'on_date', 'created_at'), newer('ng_names', 'name'),
@@ -32,6 +35,7 @@ export async function load(admin) {
     admin ? all('ng_users', 'created_at') : [],
     admin ? sb.from('ng_log').select('id, at, who, tbl, op, old, new, undone').order('id', { ascending: false }).limit(60).then(ok) : [],
     admin ? rpc('ng_logins').catch((e) => { if (/could not find|schema cache|does not exist/i.test(e.message)) return null; throw e }) : null,
+    rpc('ng_offline').catch((e) => { if (/could not find|schema cache|does not exist/i.test(e.message)) return false; throw e }),
   ])
   const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, at: x.created_at, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
   return {
@@ -45,7 +49,7 @@ export async function load(admin) {
     parts: parts && pmoves && parts.map((x) => { const mv = pmoves.filter((y) => y.part_id === x.id).map((y) => ({ id: y.id, date: y.on_date, kind: y.kind, qty: +y.qty, m: y.mill, note: s(y.note), at: y.created_at })); return { id: x.id, name: x.name, unit: x.unit, place: s(x.place), low: +x.low, at: x.created_at, mv, left: Math.round(mv.reduce((a, y) => a + (y.kind === 'used' ? -y.qty : y.qty), 0) * 100) / 100 } }),
     pay: pay && breaking && pay.map((x) => ({ id: x.id, who: x.who, work: x.work, basis: x.basis, rate: +x.rate, from: x.from_date, to: x.to_date })),
     brk: (breaking || []).map((x) => ({ date: x.on_date, shift: x.shift, who: x.who, kg: +x.kg })),
-    crews: crews ?? (pay || []), roles: crews !== null, names, users, log, logins,
+    crews: crews ?? (pay || []), roles: crews !== null, names, users, log, logins, sync: sync === true,
   }
 }
 // Everything the finance app needs to reach this database, in one line to copy
@@ -69,6 +73,14 @@ async function prepare(file) {
   return file
 }
 // The file goes up first and is listed only after that worked, so a paper shown in the app always exists.
+// The login on this device: { id }, { net: true } when it cannot be checked without internet, or null when nobody is signed in
+export async function signedIn() { const { data, error } = await sb.auth.getSession(); return data?.session ? { id: data.session.user.id } : error && (lost(error, error.status) || !navigator.onLine) ? { net: true } : null }
+// A photo made ready to be kept on the device until there is internet
+export async function paperOf(truckId, kind, file) {
+  const f = await prepare(file); if (f.size > 15 * 1048576) throw new Error(`${file.name} is over 15 MB.`)
+  const id = uuid(); return { args: { p_id: id, p_truck: truckId, p_kind: kind, p_path: `${truckId}/${kind}-${id}.${TYPES[f.type]}`, p_name: f.name }, blob: f }
+}
+export async function sendPaperFile(path, blob) { const { error } = await sb.storage.from(BUCKET).upload(path, blob, { contentType: blob.type }); if (error && !/exists|duplicate/i.test(error.message)) throw nice(error, +error.statusCode || error.status) }
 export async function upload(truckId, kind, file) {
   const f = await prepare(file)
   if (f.size > 15 * 1048576) throw new Error(`${file.name} is over 15 MB.`)

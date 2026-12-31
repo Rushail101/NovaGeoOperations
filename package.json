@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node tools/test-db.mjs && node tools/test-transfer.mjs && node tools/test-labour.mjs && node tools/test-mills.mjs && node tools/test-short.mjs && node tools/test-reports.mjs"
+    "test": "node tools/test-db.mjs && node tools/test-transfer.mjs && node tools/test-labour.mjs && node tools/test-mills.mjs && node tools/test-short.mjs && node tools/test-reports.mjs && node tools/test-offline.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0"

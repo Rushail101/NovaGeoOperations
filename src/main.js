@@ -2,7 +2,8 @@ import './style.css'
 import { labour, activeOn } from './labour.js'
 import{byInvoice,bySupplier,isShort,LIMIT}from'./short.js';import{down,idle,length}from'./mills.js'
 import { NAMES, period, periods, firstDate, filterOf, report, csv, listCsv, detailOf, production, totals, usedEmpties } from './reports.js'
-import { sb, configured, load, rpc, linkCode, upload, removeFiles, links, uuid } from './api.js'
+import { kv, store, CAN_WAIT, build, describe, tempIds, realIds, swapIds, isTemp } from './offline.js'
+import { sb, configured, load, rpc, linkCode, signedIn, paperOf, sendPaperFile, upload, removeFiles, links, uuid } from './api.js'
 
 const $=s=>document.querySelector(s),esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const iso=d=>d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
@@ -57,13 +58,48 @@ const sup=()=>me.role==='supervisor',mine=x=>!sup()||iso(new Date(x.at))===today
 const allowed=v=>V[v]&&(v==='more'||myTabs().some(x=>x[0]===v)),myTabs=()=>tabs.filter(([v])=>!(sup()&&v==='labour')&&(v!=='logins'||me.role==='admin')).map(([v,n])=>[v,sup()&&v==='plant'?'My login':n]);
 
 /* ---------- saving ---------- */
-async function refresh(){S=await load(me.role==='admin')}
+// base: what the database last sent. queue: entries not in it yet. S: both together, which is what every page shows.
+let base=null,baseAt=0,queue=[],offline=false,syncing=false;
+const waiting=()=>queue.filter(x=>!x.sent),stuck=()=>queue.filter(x=>x.err);
+const rebuild=()=>{S=build(base,queue)};
+const remember=()=>kv.put('data',{me,base,at:baseAt}).catch(()=>{});
+async function refresh(){const mark=queue.filter(x=>x.sent),b=await load(me.role==='admin');base=b;baseAt=Date.now();offline=false;for(const x of mark){queue=queue.filter(y=>y!==x);store.del(x.id).catch(()=>{})}
+  // Bags picked for a truck, or a half typed lab result, keep pointing at the right bag
+  const w=tempIds(D);if(w.length)D=swapIds(D,realIds(base,w));rebuild();remember()}
+async function hold(x){const y={id:uuid(),seq:Math.max(Date.now(),(queue.at(-1)?.seq??0)+1),uid:me.id,at:new Date().toISOString(),...x};if(!y.sent)await store.put(y).catch(()=>{throw new Error('This device could not keep the entry. Free some space, or try again when there is internet.')});queue.push(y);navigator.storage?.persist?.().catch(()=>{});return y}
+const needsNet=()=>new Error('This needs internet. Try again when the connection is back.');
 // Runs one save on the server, reloads, and offers Undo. What was typed stays on screen if it fails.
-async function act(msg,fn,args,after,undo=true){if(busy)return false;D.err='';busy=true;document.body.classList.add('busy');toast('Saving...');try{const tx=await rpc(fn,args);undoTx=undo?tx:null;await refresh();after?.();toast(typeof msg==='function'?msg():msg,undo);return true}catch(e){$('#toast').classList.remove('on');D.err=e.message;if($('#dlg').open)dlgErr(e.message);return false}finally{busy=false;document.body.classList.remove('busy');keep();render();if(D.err)document.querySelector('main [role=alert]')?.scrollIntoView({block:'center'})}}
+// Daily entries are kept on this device when there is no internet, and sent later.
+async function act(msg,fn,args,after,undo=true){if(busy)return false;D.err='';busy=true;document.body.classList.add('busy');toast('Saving...');try{let op=null,late=false;const text=()=>typeof msg==='function'?msg():msg,can=CAN_WAIT.has(fn)&&base.sync;
+    if(!can&&waiting().length&&!offline)await sync(true);
+    if(can){const x={id:uuid(),at:new Date().toISOString(),fn,args,label:text()};if(!offline&&!waiting().length&&!tempIds(args).length)try{undoTx=await rpc('ng_sync',{p_op:x.id,p_fn:fn,p_args:args,p_at:x.at});op=x}catch(e){if(!e.net)throw e;offline=true}
+      if(!op){await hold(x);undoTx=undo?'q:'+x.id:null;late=true}}
+    else{const j=JSON.stringify(args);if(tempIds(args).length||/"q:/.test(j)||queue.some(x=>x.fn==='ng_add_truck'&&!x.sent&&j.includes(x.args.p.id)))throw new Error('This entry has not reached the database yet. Send it first, or remove it from the waiting list.');
+      if(offline&&!navigator.onLine)throw needsNet();try{undoTx=await rpc(fn,args)}catch(e){if(e.net){offline=true;throw needsNet()}throw e}}
+    if(!undo)undoTx=null;
+    if(late){rebuild();setTimeout(sync,0)}else try{await refresh()}catch(e){if(!e.net)throw e;offline=true;if(op){await hold({...op,sent:true});rebuild()}}
+    after?.();toast(late?`${text()}. Kept on this device${offline?' until there is internet':', sending now'}`:text(),undo);return true}catch(e){$('#toast').classList.remove('on');D.err=e.message;if($('#dlg').open)dlgErr(e.message);return false}finally{busy=false;document.body.classList.remove('busy');keep();render();if(D.err)document.querySelector('main [role=alert]')?.scrollIntoView({block:'center'})}}
+// Sends the waiting entries in the order they were made. An entry the database refuses is kept with its reason; the rest go on.
+async function sync(quiet){if(syncing||!me||!base)return;syncing=true;const id=me.id;try{const w=await signedIn();if(w?.net){offline=true;return}if(!w||w.id!==id)return;
+    let sentAny=false;for(;;){const x=queue.find(y=>!y.sent&&!y.err&&y.uid===id);if(!x)break;x.busy=true;try{let a=x.args;const t=tempIds(a);if(t.length){let r=realIds(base,t);if(t.some(y=>!r[y])){await refresh();if(me?.id!==id)return;r=realIds(base,t)}if(t.some(y=>!r[y]))throw new Error('A jumbo bag in this entry has not reached the database. Send its shift entry first.');a=swapIds(a,r)}
+        if(x.blob)await sendPaperFile(a.p_path,x.blob);await rpc('ng_sync',{p_op:x.id,p_fn:x.fn,p_args:a,p_at:x.at});x.sent=true;sentAny=true}
+      catch(e){if(e.net){offline=true;break}x.err=e.message;await store.put({...x,busy:false}).catch(()=>{})}finally{x.busy=false}if(me?.id!==id)return}
+    if(offline&&!sentAny&&waiting().some(x=>!x.err))return;
+    await refresh();if(sentAny&&!quiet&&!waiting().length)toast('Everything is sent')}
+  catch(e){if(e.net)offline=true}
+  finally{syncing=false;if(me&&S&&!quiet){rebuild();if($('#dlg').open&&$('#waitlist'))waitCard();if(!busy)calm()}}}
+// Redraws without taking the keyboard away from someone who is typing
+const calm=()=>{const f=document.activeElement;if(f&&$('#main')?.contains(f)&&/^(INPUT|SELECT|TEXTAREA)$/.test(f.tagName)){const n=$('#netbar');if(n)n.outerHTML=netBar()}else render()};
+const dataTime=()=>baseAt?at(baseAt):'';
+const netBar=()=>{const w=waiting().filter(x=>!x.err).length,b=stuck().length,e=n=>n===1?'1 entry':`${n} entries`;return`<div id="netbar" role="status">${offline||w||b?`<div class="net ${b?'warn':''}"><div>${offline?`<strong>No internet.</strong> You see the plant as of ${dataTime()}${base.sync?', and daily entries can still be saved':''}. `:''}${w?`${e(w)} ${w===1?'is':'are'} ${offline?'waiting on this device':'being sent'}. `:''}${b?`<strong>${e(b)} could not be sent.</strong>`:''}</div>${w||b?'<button class="btn" data-a="waitlist">See them</button>':''}</div>`:''}</div>`};
+function waitCard(){const l=waiting();show(`<div id="waitlist"></div><h2>${l.length?'Waiting to be sent':'Everything is sent'}</h2>${l.length?`<p class="mut">They are stored on this device only. Do not clear the app's data or remove the app before they are sent.</p>`:''}<div>${l.map(x=>`<div class="li"><div><strong>${x.fn==='ng_add_paper'?KIND[x.args.p_kind]:esc(x.label)}</strong><div class="mut" style="overflow-wrap:anywhere">${esc(describe(x))}</div><div class="mut">Entered ${at(x.at)}</div>${x.err?`<p class="bad">${esc(x.err)}</p>`:''}</div>${x.busy?'':`<button class="x" data-a="dropWait" data-i="${x.id}">Remove</button>`}</div>`).join('')}</div><div class="row">${l.length?'<button class="btn go" data-a="sendAll">Send now</button>':''}<button class="btn" data-a="close">Close</button></div>`)}
+async function dropWaiting(id){const x=queue.find(y=>y.id===id);if(!x||x.busy||x.sent)return false;const gone=x.fn==='ng_add_truck'?queue.filter(y=>y===x||(y.fn==='ng_add_paper'&&y.args.p_truck===x.args.p.id)):[x];for(const y of gone){await store.del(y.id);queue=queue.filter(z=>z!==y)}rebuild();return true}
+addEventListener('online',()=>sync());addEventListener('offline',()=>{if(me&&S&&!busy){offline=true;calm()}});
+setInterval(()=>{if(me&&base&&!document.hidden&&!busy&&navigator.onLine&&(offline||waiting().some(x=>!x.err)))sync()},20000);
 const dlgErr=m=>{let e=$('#dlg .bad[role=alert]');if(!e){e=document.createElement('p');e.className='bad';e.setAttribute('role','alert');$('#dlg>div').append(e)}e.textContent=m};
 function toast(m,u){$('#toast').innerHTML=`<span>${esc(m)}</span>${u?'<button data-a="undo">Undo</button>':''}`;$('#toast').classList.add('on');clearTimeout(timer);timer=setTimeout(()=>$('#toast').classList.remove('on'),u?12000:6000)}
 // Uploads the chosen files of a saved truck. Those that fail are named, and can be added again from the truck.
-async function sendFiles(id,files){let done=0,bad=[];const l=Object.entries(files).flatMap(([k,a])=>a.map(f=>[k,f]));for(const[k,f]of l){toast(`Uploading ${done+bad.length+1} of ${l.length}...`);try{await upload(id,k,f);done++}catch(e){bad.push(`${KIND[k]}: ${e.message}`)}}return bad}
+async function sendFiles(id,files){let done=0,bad=[];const l=Object.entries(files).flatMap(([k,a])=>a.map(f=>[k,f]));for(const[k,f]of l){toast(`Uploading ${done+bad.length+1} of ${l.length}...`);try{if(offline||waiting().length){if(!base.sync)throw needsNet();const p=await paperOf(id,k,f);await hold({fn:'ng_add_paper',label:KIND[k],...p})}else try{await upload(id,k,f)}catch(e){if(!e.net||!base.sync)throw e;offline=true;const p=await paperOf(id,k,f);await hold({fn:'ng_add_paper',label:KIND[k],...p})}done++}catch(e){bad.push(`${KIND[k]}: ${e.message}`)}}return bad}
 const slots=(kinds)=>`<div class="slots">${kinds.map(k=>`<div class="slot ${F[k]?.length?'has':''}"><strong>${KIND[k]}</strong>${(F[k]||[]).map((f,i)=>`<div class="file"><span>${esc(f.name)}</span><button data-a="dropFile" data-k="${k}" data-i="${i}">Remove</button></div>`).join('')}<label class="btn">${F[k]?.length?'Add another':'Add photo or PDF'}<input type="file" id="f-${k}" data-file="${k}" accept="image/*,application/pdf" multiple></label></div>`).join('')}</div>`;
 
 /* ---------- small builders ---------- */
@@ -216,7 +252,7 @@ V.reports=()=>{if(ui.v==='reports')ui.page='';const x=rep(),{all,P,fl,name,r}=x,
 V.more=()=>head('More','')+`<div class="pan">${myTabs().slice(4).map(([v,n])=>`<button class="btn" style="text-align:start" data-a="go" data-v="${v}">${n}</button>`).join('')}</div>`;
 
 function render(){const lit=ui.v;document.body.classList.toggle('ro',me.role==='view');$('#nav').innerHTML='<b>Nova Geo</b><small class="mut">Plant</small>'+[...myTabs(),['more','More']].map(([v,n],i)=>`<button data-a="go" data-v="${v}" class="${v==='more'?'more':i>3?'wide':''} ${v===lit||(v==='more'&&myTabs().slice(4).some(x=>x[0]===lit))?'on':''}" ${v===lit?'aria-current="page"':''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ic[v]}"/></svg>${n==='Shift entry'?'Shift':n}</button>`).join('');
-  $('#main').innerHTML=V[ui.v]();shiftLive();cmp();bagList()}
+  $('#main').innerHTML=netBar()+V[ui.v]();shiftLive();cmp();bagList()}
 function go(v,x={}){Object.assign(ui,{miss:'',tq:''},x);ui.v=allowed(v)?v:'home';D={date:today()};F={};shown={};ui.q='';if(location.hash.slice(1)!==ui.v)try{history.replaceState(null,'','#'+ui.v)}catch{}render();keep();scrollTo(0,0)}
 const fail=m=>{D.err=m;render();document.querySelector('[role=alert]')?.scrollIntoView({block:'center'})};
 const show=(h,w)=>{$('#dlg').className=w?'wide':'';$('#dlg').innerHTML=`<div style="display:grid;gap:14px">${h}</div>`;if(!$('#dlg').open)$('#dlg').showModal()};
@@ -227,16 +263,19 @@ async function truckCard(id){const x=[...S.in,...S.out].find(y=>y.id===id);if(!x
     draw=()=>show(`<div class="row sp"><h2 style="font-size:26px">${esc(x.veh)}</h2><button class="btn" data-a="close">Close</button></div><p>${x.dir==='out'?`To ${esc(S.orders.find(o=>o.id===x.order)?.cust)}${b.length?`, ${b.length} jumbo${b.length===1?'':'s'}, ${kg(w)} by bag weights`:''}`:`From ${esc(x.sup)}`}. Weighbridge net <strong>${kg(x.net)}</strong>.${x.dir==='in'&&x.bill?` Invoice ${kg(x.bill)}.`:''}</p>${b.length?`<p class="mut">${b.map(nm).join(', ')}</p>`:''}
     <h2>Papers</h2><div class="slots">${[...(x.dir==='in'?['slip','invoice','pass']:['invoice','eway','pass','slip']),...(x.papers.some(p=>p.kind==='other')?['other']:[])].map(k=>{const p=x.papers.filter(y=>y.kind===k);return`<div class="slot ${p.length?'has':''}"><strong>${KIND[k]}</strong>${p.map(y=>`${L[y.path]&&!/pdf$/.test(y.path)?`<a href="${esc(L[y.path])}" target="_blank" rel="noopener"><img class="thumb" src="${esc(L[y.path])}" alt="${KIND[k]}"></a>`:''}<div class="file">${L[y.path]?`<a href="${esc(L[y.path])}" target="_blank" rel="noopener">${esc(y.name)}</a>`:`<span>${esc(y.name)}</span>`}${mine({at:y.created_at})?`<button data-w data-a="delPaper" data-i="${y.id}" data-t="${id}">Delete</button>`:''}</div>`).join('')}<label class="btn">${p.length?'Add another':'Add photo or PDF'}<input type="file" id="up-${k}" data-up="${id}" data-kind="${k}" accept="image/*,application/pdf" multiple></label></div>`}).join('')}</div>
     <h2>Details</h2>${mine(x)?'':'<p class="mut">Saved on an earlier day. You can add papers and fill in missing numbers. Only the admin can correct the rest.</p>'}<div class="g">${i('Date','date',`type="date" max="${today()}"`)}${i('Vehicle number','veh')}${x.dir==='in'?i('Supplier','sup'):''}${i('Gross (kg)','gross',N)}${i('Tare (kg)','tare',N)}${i('Invoice number','inv')}${x.dir==='in'&&S.names?i('Weight on the invoice (kg)','bill',N):''}${i('E-way bill number','eway')}${i('Transit pass number','pass')}</div><div class="row sp" data-w><button class="btn go" data-a="editTruck" data-i="${id}">Save details</button>${mine(x)?`<button class="x" data-a="delTruck" data-i="${id}">Delete truck</button>`:''}</div>`,true);
-  draw();const miss=x.papers.filter(p=>!L[p.path]);if(miss.length)try{Object.assign(L,await links(x.papers));if($('#dlg').open&&$('#t-veh'))draw()}catch(e){dlgErr(e.message)}}
+  for(const q of queue)if(q.blob&&q.args.p_truck===id)L[q.args.p_path]??=URL.createObjectURL(q.blob);
+  draw();const miss=x.papers.filter(p=>!L[p.path]);if(miss.length&&offline)dlgErr('Papers saved earlier open when there is internet.');else if(miss.length)try{Object.assign(L,await links(miss));if($('#dlg').open&&$('#t-veh'))draw()}catch(e){dlgErr(e.message)}}
 
 // Saves the truck, then its papers. A truck is never lost because a photo failed.
 async function saveTruck(x,msg){const id=D.id??=uuid(),files=F,has=Object.values(files).some(a=>a.length);
   if(!await act(msg,'ng_add_truck',{p:{...x,id,date:D.date,vehicle:D.veh,gross:num(D.gross),tare:num(D.tare),inv:D.inv,eway:D.eway,pass:D.pass}},()=>{D={date:today()};F={};ui.truck='list'}))return;scrollTo(0,0);
-  if(has){const bad=await sendFiles(id,files);await refresh().catch(()=>{});render();if(bad.length)show(`<h2>The truck is saved, but ${bad.length===1?'one paper is':bad.length+' papers are'} not</h2>${bad.map(b=>`<p class="bad">${esc(b)}</p>`).join('')}<p>Open the truck to add ${bad.length===1?'it':'them'} again.</p><div class="row"><button class="btn go" data-a="truck" data-i="${id}">Open the truck</button><button class="btn" data-a="close">Later</button></div>`);else toast(`${msg}, papers saved`,true)}}
+  if(has){const bad=await sendFiles(id,files),kept=waiting().length>0;if(kept){rebuild();sync()}else await refresh().catch(()=>{});render();if(bad.length)show(`<h2>The truck is saved, but ${bad.length===1?'one paper is':bad.length+' papers are'} not</h2>${bad.map(b=>`<p class="bad">${esc(b)}</p>`).join('')}<p>Open the truck to add ${bad.length===1?'it':'them'} again.</p><div class="row"><button class="btn go" data-a="truck" data-i="${id}">Open the truck</button><button class="btn" data-a="close">Later</button></div>`);else toast(kept?`${msg}. Kept on this device with its papers`:`${msg}, papers saved`,true)}}
 const A={
   go:e=>go(e.v,{...(e.stock&&{stock:e.stock}),...(e.truck&&{truck:e.truck})}),ui:e=>{ui[e.k]=e.v;if(e.k!=='mill'&&e.k!=='st')D={date:today()};render()},
   need:e=>{const x=need()[e.i];if(x.v==='shift'){go('shift');loadShift(x.f.date,x.f.shift);render()}else go(x.v,x.v==='trucks'?{truck:'list'}:x.f||{})},
-  undo:async()=>{const t=undoTx,was=S.papers.map(p=>p.path);if(!t)return;if(await act('Undone','ng_undo',{p_tx:t},()=>{D={date:today()}},false)){undoTx=null;const now=new Set(S.papers.map(p=>p.path));removeFiles(was.filter(p=>!now.has(p)))}else if(D.err){const e=D.err;D.err='';render();toast(e)}},close:()=>$('#dlg').close(),signout:async()=>{try{sessionStorage.removeItem('ng-draft')}catch{}await sb.auth.signOut()},
+  waitlist:()=>waitCard(),sendAll:async()=>{for(const x of queue)if(x.err){delete x.err;await store.put({...x,busy:false}).catch(()=>{})}rebuild();toast('Sending...');await sync();if(offline)toast('Still no internet. The entries are safe on this device.')},
+  dropWait:e=>{const x=queue.find(y=>y.id===e.i);if(!x)return waitCard();show(`<h2>Remove this entry?</h2><p>${x.fn==='ng_add_paper'?KIND[x.args.p_kind]:esc(x.label)}. ${esc(describe(x))}</p><p>It was never sent, so it is gone for good.</p><div class="row"><button class="btn go" data-a="dropWait2" data-i="${x.id}">Remove it</button><button class="btn" data-a="waitlist">Keep it</button></div>`)},dropWait2:async e=>{if(!await dropWaiting(e.i))toast('This entry has just been sent.');render();waitCard()},
+  undo:async()=>{if(isTemp(undoTx)){const id=undoTx.slice(2);if(await dropWaiting(id)){undoTx=null;D={date:today()};render();toast('Undone')}else toast('It has just been sent. Correct it on its own page.');return}const t=undoTx,was=S.papers.map(p=>p.path);if(!t)return;if(await act('Undone','ng_undo',{p_tx:t},()=>{D={date:today()}},false)){undoTx=null;const now=new Set(S.papers.map(p=>p.path));removeFiles(was.filter(p=>!now.has(p)))}else if(D.err){const e=D.err;D.err='';render();toast(e)}},close:()=>$('#dlg').close(),signout:async()=>{if(offline)return toast('Signing out needs internet.');if(waiting().length)await sync();if(waiting().length&&!$('#dlg [data-a=signout]'))return show(`<h2>${waiting().length===1?'One entry is':`${waiting().length} entries are`} not sent yet</h2><p>If you sign out now, they stay on this device and are sent only when you sign in here again with the same login.</p><div class="row"><button class="btn go" data-a="waitlist">See them</button><button class="btn" data-a="signout">Sign out anyway</button></div>`);try{sessionStorage.removeItem('ng-draft')}catch{}const{error}=await sb.auth.signOut();if(error)toast('Signing out needs internet.')},
   dropFile:e=>{F[e.k].splice(+e.i,1);render()},
   shiftpick:e=>{loadShift(D.date,e.v);render()},
   saveShift:()=>{if(!D.date||D.date>today())return fail('Pick a production date up to today.');const use=[];for(const k of[1,2]){const x=D.m[k],w=ws(k);if(!x.old&&!w.length&&[x.hours,x.feed,x.down,x.kwh].every(v=>v===''))continue;
@@ -312,12 +351,12 @@ document.addEventListener('click',e=>{const b=e.target.closest('[data-a]');if(!b
 document.addEventListener('input',e=>{const x=e.target;if(!S)return;if(x.dataset.m){const k=x.dataset.m.split('.'),l=k.pop();k.reduce((o,y)=>o[y]??={},D)[l]=x.value;shiftLive();cmp()}else if(x.dataset.lab)(D.lab[x.dataset.lab]??={})[x.dataset.f]=x.value;else if('q'in x.dataset){ui.q=x.value;bagList()}else if('tq'in x.dataset){ui.tq=x.value;render();const y=$('#tq');y.focus();y.setSelectionRange(y.value.length,y.value.length)}else return;keep()});
 document.addEventListener('change',async e=>{const x=e.target,k=x.dataset.m;if(!S)return;if(k==='date'&&ui.v==='shift'&&x.value){loadShift(x.value,D.shift);render()}else if(k==='lb'||k==='lw'){if(D.lw==='other')D.lb='month';render()}else if(x.dataset.rep){ui[x.dataset.rep]=x.value;if(x.dataset.rep==='rr')ui.rf='';redoRep(x.id)}else if('month'in x.dataset){ui.lm=x.value;render()}else if(k==='order'){D.pick=[];D.err='';render()}
   else if(x.dataset.file&&x.files.length){(F[x.dataset.file]??=[]).push(...x.files);render()}
-  else if(x.dataset.up&&x.files.length&&!busy){const id=x.dataset.up,l={[x.dataset.kind]:[...x.files]};busy=true;let bad=[];try{bad=await sendFiles(id,l);await refresh()}catch(er){bad.push(er.message)}busy=false;render();await truckCard(id);if(bad.length){$('#toast').classList.remove('on');dlgErr(bad.join(' '))}else toast('Paper saved')}
+  else if(x.dataset.up&&x.files.length&&!busy){const id=x.dataset.up,l={[x.dataset.kind]:[...x.files]};busy=true;let bad=[];try{bad=await sendFiles(id,l);if(waiting().length){rebuild();sync()}else await refresh()}catch(er){bad.push(er.message)}busy=false;render();await truckCard(id);if(bad.length){$('#toast').classList.remove('on');dlgErr(bad.join(' '))}else toast('Paper saved')}
   else if(x.dataset.role){const u=S.users.find(y=>y.id===x.dataset.role);act(`Access changed for ${u.name}`,'ng_set_role',{p_id:u.id,p_role:x.value},null,false)}});
 document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.id==='quick'){e.preventDefault();A.quick()}});
 addEventListener('hashchange',()=>{const v=location.hash.slice(1);if(S&&V[v]&&v!==ui.v)go(v)});
 // Coming back to the app after a while shows what others entered meanwhile, without touching a half-filled form
-let seen=Date.now();document.addEventListener('visibilitychange',async()=>{if(document.hidden){seen=Date.now();return}if(S&&!busy&&Date.now()-seen>6e4&&!$('#dlg').open&&!Object.values(F).some(a=>a.length))try{await refresh();if(!document.activeElement?.dataset?.m)render()}catch{}});
+let seen=Date.now();document.addEventListener('visibilitychange',async()=>{if(document.hidden){seen=Date.now();return}if(S&&!busy&&(offline||waiting().length))return sync();if(S&&!busy&&Date.now()-seen>6e4&&!$('#dlg').open&&!Object.values(F).some(a=>a.length))try{await refresh();if(!document.activeElement?.dataset?.m)render()}catch(e){if(e.net){offline=true;calm()}}});
 
 /* ---------- signing in ---------- */
 let gate='in',gmsg='',gbad='';
@@ -336,11 +375,21 @@ document.addEventListener('submit',async e=>{e.preventDefault();if(e.target.id!=
     else if(gate==='forgot'){if(!mail.includes('@'))throw new Error('A username has no email. Ask the plant admin for a new PIN.');const{error}=await sb.auth.resetPasswordForEmail(mail,{redirectTo:here});if(error)throw error;gate='in';gmsg=`If ${mail} has an account, a link is on its way.`;door()}
     else{const{error}=await sb.auth.updateUser({password:v('pw')});if(error)throw error;gmsg='';await enter()}
   }catch(er){gbad=/invalid login/i.test(er.message)?'The login or password is not right.':/not confirmed/i.test(er.message)?'Open the link in the email we sent you first.':/fetch|network/i.test(er.message)?'No connection. Try again.':er.message;const m=$('#g-email')?.value,n=$('#g-name')?.value;door();if(m)$('#g-email').value=m;if(n)$('#g-name').value=n}finally{busy=false}});
-async function enter(){try{me=await rpc('ng_me',{p_name:null});if(!['admin','entry','supervisor','view'].includes(me.role)){gate='wait';gmsg=me.role==='blocked'?'This login has been blocked. Speak to the plant admin.':`${me.name}, your account is made. The plant admin has to allow it before you can see anything.`;return door()}
-    S=await load(me.role==='admin');$('#app').innerHTML='<nav id="nav" aria-label="Main"></nav><main id="main"></main>';let d;try{d=JSON.parse(sessionStorage.getItem('ng-draft'))}catch{}const h=location.hash.slice(1);
-    if(d?.ui&&allowed(d.ui.v)&&(!h||h===d.ui.v)){Object.assign(ui,d.ui);D={...d.D,err:''};try{render()}catch{go('home')}}else go(h||'home')
+// Opens the app with fresh data, or with the copy on this device when the internet is missing or too slow
+const within=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(Object.assign(new Error('No connection. Try again.'),{net:true})),ms))]);
+const fresh=async()=>{const m=await rpc('ng_me',{p_name:null}),ok=['admin','entry','supervisor','view'].includes(m.role);return{m,b:ok?await load(m.role==='admin'):null}};
+async function enter(uid){const saved=await kv.get('data').catch(()=>null),copy=saved&&saved.base&&(!uid||saved.me.id===uid)?saved:null;try{
+    if(copy&&!navigator.onLine)throw Object.assign(new Error(''),{net:true});
+    const{m,b}=await(copy?within(fresh(),9000):fresh());me=m;if(!b){kv.del('data').catch(()=>{});gate='wait';gmsg=me.role==='blocked'?'This login has been blocked. Speak to the plant admin.':`${me.name}, your account is made. The plant admin has to allow it before you can see anything.`;return door()}
+    base=b;baseAt=Date.now();offline=false}
+  catch(e){if(!e.net||!copy){gate='wait';gmsg=e.net?'No internet. Open the app once with internet on this device, then it also works without.':e.message;return door()}me=copy.me;base=copy.base;baseAt=copy.at;offline=true}
+  try{queue=(await store.all().catch(()=>[])).filter(x=>x.uid===me.id).map(x=>({...x,busy:false}));if(!offline)remember();rebuild();$('#app').innerHTML='<nav id="nav" aria-label="Main"></nav><main id="main"></main>';let d;try{d=JSON.parse(sessionStorage.getItem('ng-draft'))}catch{}const h=location.hash.slice(1);
+    if(d?.ui&&allowed(d.ui.v)&&(!h||h===d.ui.v)){Object.assign(ui,d.ui);D={...d.D,err:''};try{render()}catch{go('home')}}else go(h||'home');if(offline||waiting().length)sync()
   }catch(e){gate='wait';gmsg=e.message;door()}}
 async function begin(){if(!configured){gate='off';gmsg='Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY to the hosting settings and deploy again. The steps are in README.md.';return door()}
-  let recovering=/type=recovery/.test(location.hash);sb.auth.onAuthStateChange((ev)=>{if(ev==='PASSWORD_RECOVERY'){recovering=true;gate='reset';gmsg='';door()}else if(ev==='SIGNED_OUT'){D={};F={};me=null;gate='in';gmsg='';door()}});
-  const{data}=await sb.auth.getSession();if(recovering){gate='reset';door()}else if(data.session)await enter();else door()}
+  let recovering=/type=recovery/.test(location.hash);sb.auth.onAuthStateChange((ev)=>{if(ev==='PASSWORD_RECOVERY'){recovering=true;gate='reset';gmsg='';door()}else if(ev==='SIGNED_OUT'){D={};F={};me=null;base=null;queue=[];offline=false;kv.del('data').catch(()=>{});gate='in';gmsg='';door()}});
+  // Without internet an expired login cannot be renewed yet. The person last signed in on this device still sees their copy.
+  if(!recovering&&!navigator.onLine&&(await kv.get('data').catch(()=>null)))return enter();
+  const w=await within(signedIn(),9000).catch(()=>({net:true}));if(recovering){gate='reset';door()}else if(w)await enter(w.id);else door()}
+if(import.meta.env.PROD&&'serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 begin();
