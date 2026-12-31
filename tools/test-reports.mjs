@@ -1,6 +1,6 @@
 // Reports: periods, and totals that have to agree with each other and with the rest of the app
 import assert from 'node:assert/strict'
-import { period, periods, report, csv, NAMES, filterOf, production, totals, usedEmpties, firstDate } from '../src/reports.js'
+import { period, periods, report, csv, NAMES, filterOf, listCsv, detailOf, ranges, production, totals, usedEmpties, firstDate } from '../src/reports.js'
 import { down } from '../src/mills.js'
 import { labour } from '../src/labour.js'
 const P = (k, d) => { const x = period(k, d); return [x.from, x.to, x.label] }
@@ -30,7 +30,7 @@ S.pay.push({ id: 'a', who: 'Ramesh', work: 'operating', basis: 'tonne', rate: 30
 const near = (a, b, m) => assert.ok(Math.abs(a - b) < 1e-6 * Math.max(1, Math.abs(b)), `${m}: ${a} is not ${b}`), add = (l, f) => l.reduce((a, x) => a + (f(x) || 0), 0), rep = (id, p, f) => report(id, S, p, today, f, now)
 assert.equal(firstDate(S, today), '2026-01-15')
 
-for (const [id] of NAMES) for (const kind of ['month', 'quarter', 'year']) for (const p of periods(kind, '2026-01-15', today)) {
+for (const [id] of NAMES) for (const kind of ['month', 'quarter', 'year', 'all']) for (const p of periods(kind, '2026-01-15', today)) {
   const x = rep(id, p); assert.ok(x.cards.length >= 3)
   // Every column that is counted or weighed adds up to its total
   for (const t of x.tables) { for (const row of [...t.rows, ...(t.total ? [t.total] : [])]) assert.equal(row.length, t.cols.length, `${id} ${t.title}`)
@@ -55,4 +55,11 @@ assert.equal(totals(production({ shifts: [{ date: today, shift: 0, m: 1, feed: 1
 // Excel file: numbers stay numbers, commas and quotes survive, nothing opens as a formula
 const f = csv(['Nova Geo'], rep('out', y)); assert.ok(f.includes(`"'=Bharat, ""Tiles"""`)); assert.ok(!/(^|,)=/m.test(f)); assert.ok(!/NaN|undefined|\[object/.test(f))
 for (const [id] of NAMES) assert.ok(!/NaN|undefined|Infinity|\[object/.test(csv(['x'], rep(id, y)) + csv(['x'], report(id, { ...S, in: [], out: [], shifts: [], bags: [], moves: [], stops: null, parts: null, pay: [], orders: [] }, y, today, '', now))), id)
+// All dates is every period together, and the detailed list has one line for each entry under one row of headings
+const A = periods('all', '2026-01-15', today)[0]; assert.equal(A.months.length, 12)
+for (const id of ['in', 'out', 'made', 'stops']) near(add(periods('month', '2026-01-15', today), (p) => card(id, p, 0)), card(id, A, 0), 'all ' + id)
+for (const [id, n] of [['in', S.in.length], ['out', S.out.length], ['lab', S.bags.length], ['orders', 2]]) { const L = listCsv(detailOf(rep(id, A))).split('\r\n'); assert.equal(L.length, n + 1, id); assert.ok(!/NaN|undefined|\[object|^Total/m.test(L.join('\n'))) }
+assert.equal(detailOf(rep('stock', A)), null); assert.ok(detailOf(rep('labour', A)))
+assert.ok(listCsv({ cols: [['E', 'text']], rows: [['371234567890'], ['12345']] }).endsWith('"=""371234567890"""\r\n12345'))
+assert.equal(ranges([{ m: 2, n: 3 }, { m: 1, n: 11 }, { m: 1, n: 10 }, { m: 1, n: 14 }, { m: 1, n: 1, old: 'NG-1-0007' }]), 'NG(1) 10-11, 14; NG(2) 3; NG-1-0007'); assert.equal(ranges(), '')
 console.log('reports: all tests passed')

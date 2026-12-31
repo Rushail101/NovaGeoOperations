@@ -20,6 +20,7 @@ export function period(kind, date) {
 }
 // Every period from the first entry until today, newest first
 export function periods(kind, first, today) {
+  if (kind === 'all') { const f = first > today ? today : first, months = periods('month', f, today).reverse().map((x) => x.months[0]); return [{ kind, from: f, to: today, months, label: 'All dates' }] }
   const out = []; let x = period(kind, first > today ? today : first)
   for (; x.from <= today;) { out.unshift(x); const [y, m, d] = x.to.split('-').map(Number); x = period(kind, local(new Date(y, m - 1, d + 1))) }
   return out
@@ -51,10 +52,12 @@ export function stopList(S, from, to, today, mill, now = Date.now()) {
   return out.sort((x, w) => x.date.localeCompare(w.date))
 }
 const groupBy = (l, f) => { const m = new Map(); for (const x of l) { const n = String(f(x) || 'Not entered').trim(), k = n.toLowerCase(); (m.get(k) || m.set(k, { name: n, l: [] }).get(k)).l.push(x) } return [...m.values()] }
+// NG(1) 10-14, 17; NG(2) 3
+export const ranges = (l = []) => [...groupBy(l.filter((b) => !b.old), (b) => `NG(${b.m})`).sort((a, b) => a.name.localeCompare(b.name)).map((g) => { const out = []; for (const n of g.l.map((b) => b.n).sort((a, b) => a - b)) { const z = out.at(-1); if (z && n === z[1] + 1) z[1] = n; else out.push([n, n]) } return `${g.name} ${out.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ')}` }), ...l.filter((b) => b.old).map((b) => b.old)].join('; ')
 const has = (v, f) => !f || String(v || '').trim().toLowerCase() === f
 const uniq = (l) => groupBy(l.filter(Boolean), (x) => x).map((x) => x.name).sort((a, b) => a.localeCompare(b))
 
-export const NAMES = [['all', 'Overview'], ['in', 'Trucks in'], ['out', 'Trucks out'], ['made', 'Production'], ['stock', 'Stock'], ['orders', 'Orders'], ['lab', 'Lab'], ['stops', 'Mill stops'], ['parts', 'Spare parts'], ['labour', 'Labour']]
+export const NAMES = [['all', 'Overview'], ['in', 'Trucks in'], ['out', 'Trucks out'], ['made', 'Production'], ['stock', 'Stock'], ['orders', 'Orders'], ['lab', 'Jumbo bags and lab'], ['stops', 'Mill stops'], ['parts', 'Spare parts'], ['labour', 'Labour']]
 const BOTH = [['1', 'Mill 1'], ['2', 'Mill 2']]
 // What a report can be narrowed to: [label, "everything" label, [[value, text]]]
 export function filterOf(id, S) {
@@ -69,7 +72,7 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
   const steps = (dates) => (month ? [...new Set(dates)].sort().map((d) => ({ key: d, label: d, of: (l) => l.filter((x) => x.date === d), from: d, to: d }))
     : P.months.filter((x) => x.key <= end.slice(0, 7)).map((x) => ({ key: x.key, label: x.label, of: (l) => l.filter((y) => y.date.slice(0, 7) === x.key), from: x.key + '-01', to: x.key + '-31' })))
   const by = month ? 'Day by day' : 'Month by month', first = month ? ['Date', 'date'] : ['Month', 'text']
-  const bars = (title, l, v) => ({ title, items: month ? [...Array(+end.slice(8))].map((_, i) => { const d = `${end.slice(0, 8)}${p2(i + 1)}`; return { label: String(i + 1), v: v(l.filter((x) => x.date === d)) } }) : steps().map((s) => ({ label: s.label.slice(0, 3), v: v(s.of(l)) })) })
+  const bars = (title, l, v) => ({ title, months: !month, items: month ? [...Array(+end.slice(8))].map((_, i) => { const d = `${end.slice(0, 8)}${p2(i + 1)}`; return { label: String(i + 1), v: v(l.filter((x) => x.date === d)) } }) : steps().map((s) => ({ label: s.label.slice(0, 3), v: v(s.of(l)) })) })
   const w = new Map(), n = new Map(); for (const b of S.bags) if (b.truck) { w.set(b.truck, (w.get(b.truck) || 0) + b.kg); n.set(b.truck, (n.get(b.truck) || 0) + 1) }
   const load = (x) => w.get(x.id) ?? x.net
 
@@ -90,12 +93,13 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
         { title: 'Every truck', big: true, cols: [['Date', 'date'], ['Vehicle', 'text'], ['Supplier', 'text'], ['Gross (kg)', 'kg'], ['Tare (kg)', 'kg'], ['Net (kg)', 'kg'], ['Invoice', 'text'], ['Invoice weight (kg)', 'kg']], rows: l.map((x) => [x.date, { v: x.veh, a: 'truck', i: x.id }, x.sup, x.gross, x.tare, x.net, x.inv, x.bill === '' ? null : x.bill]), total: ['Total', '', '', sum(l, (x) => x.gross), sum(l, (x) => x.tare), kg, '', null] }] }
   }
   if (id === 'out') {
+    const bags = new Map(); for (const b of S.bags) if (b.truck) (bags.get(b.truck) || bags.set(b.truck, []).get(b.truck)).push(b)
     const l = S.out.filter((x) => inside(x) && has(cust(S, x), f)), kg = sum(l, load), J = sum(l, (x) => n.get(x.id))
     const g = (title, h, fn) => ({ title, cols: [[h, 'text'], ['Trucks', 'n'], ['Jumbos', 'n'], ['Sent (t)', 't'], ['Share', 'pct']], rows: groupBy(l, fn).map((q) => [q.name, q.l.length, sum(q.l, (x) => n.get(x.id)), sum(q.l, load), (sum(q.l, load) / kg) * 100]).sort((x, y) => y[3] - x[3]), total: ['Total', l.length, J, kg, kg ? 100 : null] })
     return { cards: [['Sent out', kg, 't'], ['Trucks', l.length, 'n'], ['Jumbos', J, 'n'], ['Average truck', l.length ? kg / l.length : null, 't']], bars: bars('Sent out, tonnes', l, (a) => sum(a, load)),
       tables: [g('By customer', 'Customer', (x) => cust(S, x)), g('By mesh size', 'Mesh size', (x) => order(S, x)?.mesh),
         { title: by, cols: [first, ['Trucks', 'n'], ['Jumbos', 'n'], ['Sent (t)', 't']], rows: steps(l.map((x) => x.date)).map((s) => [s.label, s.of(l).length, sum(s.of(l), (x) => n.get(x.id)), sum(s.of(l), load)]), total: ['Total', l.length, J, kg] },
-        { title: 'Every truck', big: true, note: 'Sent is the bag weights added up, or the weighbridge net if the truck went without numbered bags.', cols: [['Date', 'date'], ['Vehicle', 'text'], ['Customer', 'text'], ['Order', 'text'], ['Mesh', 'text'], ['Jumbos', 'n'], ['Sent (kg)', 'kg'], ['Weighbridge (kg)', 'kg'], ['Invoice', 'text'], ['E-way bill', 'text'], ['Transit pass', 'text']], rows: l.map((x) => [x.date, { v: x.veh, a: 'truck', i: x.id }, cust(S, x), order(S, x)?.no || '', order(S, x)?.mesh || '', n.get(x.id) || 0, load(x), x.net, x.inv, x.eway, x.pass]), total: ['Total', '', '', '', '', J, kg, sum(l, (x) => x.net), '', '', ''] }] }
+        { title: 'Every truck', big: true, note: 'Sent is the bag weights added up, or the weighbridge net if the truck went without numbered bags.', cols: [['Date', 'date'], ['Vehicle', 'text'], ['Customer', 'text'], ['Order', 'text'], ['Mesh', 'text'], ['Jumbos', 'n'], ['Sent (kg)', 'kg'], ['Gross (kg)', 'kg'], ['Tare (kg)', 'kg'], ['Weighbridge net (kg)', 'kg'], ['Invoice', 'text'], ['E-way bill', 'text'], ['Transit pass', 'text'], ['Bag numbers', 'text']], rows: l.map((x) => [x.date, { v: x.veh, a: 'truck', i: x.id }, cust(S, x), order(S, x)?.no || '', order(S, x)?.mesh || '', n.get(x.id) || 0, load(x), x.gross, x.tare, x.net, x.inv, x.eway, x.pass, ranges(bags.get(x.id))]), total: ['Total', '', '', '', '', J, kg, sum(l, (x) => x.gross), sum(l, (x) => x.tare), sum(l, (x) => x.net), '', '', '', ''] }] }
   }
   if (id === 'made') {
     const l = production(S, P.from, end, f), T = totals(l), line = (name, a) => { const t = totals(a); return [name, t.n, t.kg, t.feed, t.yield, t.hours, t.kwh || null, t.unit] }, C = [['Jumbos', 'n'], ['Made (t)', 't'], ['Fed (t)', 't'], ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n'], ['Units a tonne', 'n1']], total = line('Total', l)
@@ -166,7 +170,11 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
 // ---------- the file for Excel ----------
 const plain = (v, t) => (v && typeof v === 'object' ? v.v : v == null || v === '' ? '' : t === 'at' && /^\d{4}-/.test(v) ? `${local(v)} ${new Date(v).toTimeString().slice(0, 5)}` : t === 't' ? Math.round(v) / 1000 : typeof v === 'number' ? Math.round(v * 1000) / 1000 : v)
 // Text that starts like a formula must stay text when Excel opens the file
-const cell = (v) => { const s = typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : String(v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
+// Excel shortens numbers of 12 digits or more, such as e-way bills, unless they are marked as text
+const cell = (v) => { if (typeof v === 'string' && /^\d{12,}$/.test(v)) return `"=""${v}"""`; const s = typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : String(v); return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s }
+// Only the line by line list, with the headings in the first row so that it can be sorted and filtered
+export const detailOf = (r) => r.tables.find((t) => t.big) || (/^Every|^Who/.test(r.tables[0].title) ? r.tables[0] : null)
+export const listCsv = (t) => '\ufeff' + [t.cols.map((c) => c[0] + (c[1] === 'pct' ? ' %' : '')), ...t.rows.map((x) => x.map((v, i) => plain(v, t.cols[i][1])))].map((x) => x.map(cell).join(',')).join('\r\n')
 export function csv(heads, r) {
   const L = [...heads.map((x) => [x]), [], ...r.cards.map(([l, v, t]) => [t === 't' ? `${l} (t)` : t === 'h' ? `${l} (hours)` : t === 'pct' ? `${l} (%)` : t === 'rs' ? `${l} (Rs)` : t === 'gap' ? `${l} (kg)` : l, plain(v, t)])]
   if (r.warn) L.push([r.warn])
