@@ -819,6 +819,19 @@ do $$ declare f text; begin
   end loop;
 end $$;
 
+-- ================= What the WhatsApp report says =================
+-- {title, note, parts}. Empty until the admin changes it: then the app sends its usual report.
+alter table ng_settings add column if not exists report jsonb;
+create or replace function ng_save_report(p jsonb) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('admin');
+  if p is not null and (jsonb_typeof(p) <> 'object' or jsonb_typeof(p->'parts') is distinct from 'array' or length(p::text) > 3000) then raise exception 'The report could not be saved'; end if;
+  update ng_settings set report = p where id = 1;
+  return txid_current();
+end $$;
+revoke execute on function ng_save_report(jsonb) from public, anon, authenticated;
+grant execute on function ng_save_report(jsonb) to authenticated;
+
 -- ================= File storage (private) =================
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
 values ('ng-papers', 'ng-papers', false, 15728640, '{application/pdf,image/jpeg,image/png,image/webp}')

@@ -40,7 +40,7 @@ export async function load(admin) {
   ])
   const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, at: x.created_at, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
   return {
-    ops: set.operators, mesh: set.meshes, grades: set.grades ?? null, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date, loss: yard && set.loss_pct != null ? +set.loss_pct : null, bucket: +set.bucket_kg || 0, yard: (yard || []).map((x) => ({ id: x.id, date: x.on_date, kg: +x.kg, note: s(x.note) })),
+    ops: set.operators, mesh: set.meshes, grades: set.grades ?? null, report: 'report' in set ? set.report || {} : null, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date, loss: yard && set.loss_pct != null ? +set.loss_pct : null, bucket: +set.bucket_kg || 0, yard: (yard || []).map((x) => ({ id: x.id, date: x.on_date, kg: +x.kg, note: s(x.note) })),
     orders: orders.map((x) => ({ id: x.id, no: x.no, cust: x.customer, mesh: x.mesh, kg: +x.kg, white: n(x.min_white), fe: n(x.max_fe), due: s(x.due), closed: x.closed, at: x.created_at })),
     in: tr.filter((x) => x.dir === 'in'), out: tr.filter((x) => x.dir === 'out'), papers,
     shifts: shifts.map((x) => ({ id: x.id, date: x.on_date, shift: x.shift, m: x.mill, op: s(x.operator), hours: +x.hours, feed: +x.feed_kg, down: +x.down_h, why: s(x.why), kwh: n(x.kwh), at: x.created_at })),
