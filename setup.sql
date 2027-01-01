@@ -67,6 +67,12 @@ alter table ng_papers drop constraint if exists ng_papers_kind_check;
 alter table ng_papers add constraint ng_papers_kind_check check (kind in ('slip','invoice','eway','pass','other'));
 alter table ng_trucks add column if not exists imported boolean not null default false;
 alter table ng_bags add column if not exists old_no text unique;
+-- Grade of a bag (A, M, B ...) and the lab values L, a and b. WI, the whiteness, is the column white.
+alter table ng_settings add column if not exists grades text[] not null default '{"A","M","B"}';
+alter table ng_bags add column if not exists grade text;
+alter table ng_bags add column if not exists lab_l numeric;
+alter table ng_bags add column if not exists lab_a numeric;
+alter table ng_bags add column if not exists lab_b numeric;
 alter table ng_bags drop constraint if exists ng_bags_mill_no_on_date_key;
 create unique index if not exists ng_bags_no on ng_bags (mill, no, on_date) where old_no is null;
 create index if not exists ng_bags_truck on ng_bags (truck_id);
@@ -153,7 +159,7 @@ begin
   if tg_op = 'UPDATE' then
     b := to_jsonb(new);
     free := case tg_table_name when 'ng_bags' then array['status','truck_id'] when 'ng_parts' then array['place'] else free end;
-    foreach k in array case tg_table_name when 'ng_bags' then array['white','fe'] when 'ng_trucks' then array['inv_no','eway_no','pass_no','bill_kg'] when 'ng_stops' then array['end_at'] else array[]::text[] end loop
+    foreach k in array case tg_table_name when 'ng_bags' then array['white','fe','grade','lab_l','lab_a','lab_b'] when 'ng_trucks' then array['inv_no','eway_no','pass_no','bill_kg'] when 'ng_stops' then array['end_at'] else array[]::text[] end loop
       if a->k = 'null' then free := free || k; end if;
     end loop;
     if tg_table_name = 'ng_stops' and a->'end_at' = 'null' then free := free || array['note']; end if;
@@ -368,7 +374,7 @@ begin
        where old_no is null and mill = m and no between k and k + jsonb_array_length(r->'weights') - 1 and ng_run(on_date) = ng_run(p_date);
       if taken is not null then raise exception '% already exists. Change the first bag number.', taken; end if;
       for w in select * from jsonb_array_elements(r->'weights') loop
-        insert into ng_bags (mill, no, on_date, shift, kg, mesh) values (m, k, p_date, p_shift, (w#>>'{}')::numeric, r->>'mesh');
+        insert into ng_bags (mill, no, on_date, shift, kg, mesh, grade) values (m, k, p_date, p_shift, (w#>>'{}')::numeric, r->>'mesh', nullif(trim(r->>'grade'), ''));
         k := k + 1;
       end loop;
     end if;
@@ -439,13 +445,14 @@ begin
   if not found then raise exception 'This bag has already been sent'; end if;
   return txid_current();
 end $$;
--- p_rows: [{id, white, fe, hold}]
+-- p_rows: [{id, l, a, b, white, hold}]. white is the WI. fe (iron) is no longer asked for, but stays where it was entered.
 create or replace function ng_save_lab(p_rows jsonb) returns bigint language plpgsql security definer set search_path = public as $$
 declare r jsonb;
 begin
   perform ng_need('entry');
   for r in select * from jsonb_array_elements(p_rows) loop
-    update ng_bags set white = (r->>'white')::numeric, fe = (r->>'fe')::numeric,
+    update ng_bags set white = (r->>'white')::numeric, fe = case when r ? 'fe' then (r->>'fe')::numeric else fe end,
+      lab_l = case when r ? 'l' then (r->>'l')::numeric else lab_l end, lab_a = case when r ? 'a' then (r->>'a')::numeric else lab_a end, lab_b = case when r ? 'b' then (r->>'b')::numeric else lab_b end,
       status = case when status = 'stock' and (r->>'hold')::boolean then 'hold' else status end where id = (r->>'id')::uuid;
   end loop;
   return txid_current();
@@ -586,7 +593,8 @@ create or replace function ng_save_settings(p jsonb) returns bigint language plp
 begin
   perform ng_need('admin');
   update ng_settings set operators = array(select jsonb_array_elements_text(p->'operators')), meshes = array(select jsonb_array_elements_text(p->'meshes')),
-    restart = p->>'restart', low_empty = (p->>'low')::int, open_quartz = (p->>'open_quartz')::numeric, open_date = (p->>'open_date')::date where id = 1;
+    restart = p->>'restart', low_empty = (p->>'low')::int, open_quartz = (p->>'open_quartz')::numeric, open_date = (p->>'open_date')::date,
+    grades = case when p ? 'grades' then array(select jsonb_array_elements_text(p->'grades')) else grades end where id = 1;
   return txid_current();
 end $$;
 
@@ -638,6 +646,7 @@ begin
   case p_fn
     when 'ng_save_shift' then perform ng_save_shift((a->>'p_date')::date, (a->>'p_shift')::int, a->'p_rows');
     when 'ng_pack_bag' then perform ng_pack_bag((a->>'p_id')::uuid, (a->>'p_mill')::int, (a->>'p_no')::int, (a->>'p_date')::date, (a->>'p_shift')::int, (a->>'p_kg')::numeric, a->>'p_mesh', (a->>'p_at')::timestamptz);
+      if nullif(trim(a->>'p_grade'), '') is not null then update ng_bags set grade = trim(a->>'p_grade') where id = (a->>'p_id')::uuid; end if;
     when 'ng_add_truck' then perform ng_add_truck(a->'p');
     when 'ng_add_paper' then perform ng_add_paper((a->>'p_id')::uuid, (a->>'p_truck')::uuid, a->>'p_kind', a->>'p_path', a->>'p_name');
     when 'ng_add_move' then perform ng_add_move((a->>'p_id')::uuid, (a->>'p_date')::date, a->>'p_kind', (a->>'p_qty')::int, a->>'p_note');
@@ -712,10 +721,12 @@ do $$ declare f text; begin
 end $$;
 
 -- ================= Correcting a filled bag =================
-create or replace function ng_edit_bag(p_id uuid, p_mill int, p_no int, p_date date, p_shift int, p_kg numeric, p_mesh text) returns bigint language plpgsql security definer set search_path = public as $$
+drop function if exists ng_edit_bag(uuid, int, int, date, int, numeric, text);
+drop function if exists ng_can_edit_bag();
+create or replace function ng_edit_bag(p_id uuid, p_mill int, p_no int, p_date date, p_shift int, p_kg numeric, p_mesh text, p_grade text) returns bigint language plpgsql security definer set search_path = public as $$
 declare b ng_bags; s int := p_shift;
 begin
-  perform ng_need('entry');
+  perform ng_need('admin');
   perform pg_advisory_xact_lock(724002);
   select * into b from ng_bags where id = p_id for update;
   if not found then raise exception 'This bag is not there any more'; end if;
@@ -723,19 +734,37 @@ begin
   if p_kg is null or p_kg <= 0 then raise exception 'Enter the weight'; end if;
   if coalesce(trim(p_mesh), '') = '' then raise exception 'Choose the mesh size'; end if;
   -- Bags of the old app keep the number and the day written on them
-  if b.old_no is not null then update ng_bags set kg = p_kg, mesh = p_mesh where id = p_id; return txid_current(); end if;
+  if b.old_no is not null then update ng_bags set kg = p_kg, mesh = p_mesh, grade = nullif(trim(p_grade), '') where id = p_id; return txid_current(); end if;
   if p_date is null or p_date > ng_today() then raise exception 'The production date cannot be in the future'; end if;
   if p_no is null or p_no < 1 then raise exception 'Enter the bag number'; end if;
   if exists (select 1 from ng_bags where id <> p_id and old_no is null and mill = p_mill and no = p_no and ng_run(on_date) = ng_run(p_date)) then
     raise exception '% already exists. Change the bag number.', ng_bag_name(p_mill, p_no, p_date); end if;
   if exists (select 1 from ng_shifts where on_date = p_date and mill = p_mill and shift = -1) then s := -1;
   elsif s = -1 and exists (select 1 from ng_shifts where on_date = p_date and mill = p_mill) then raise exception 'Mill % is entered by shift for this day. Choose the shift.', p_mill; end if;
-  update ng_bags set mill = p_mill, no = p_no, on_date = p_date, shift = s, kg = p_kg, mesh = p_mesh where id = p_id;
+  update ng_bags set mill = p_mill, no = p_no, on_date = p_date, shift = s, kg = p_kg, mesh = p_mesh, grade = nullif(trim(p_grade), '') where id = p_id;
   return txid_current();
 end $$;
-create or replace function ng_can_edit_bag() returns boolean language sql stable security definer set search_path = public as $$ select ng_can('entry') $$;
+-- The small corrections of every day, for everyone who enters data. The guard keeps a supervisor to the day it was saved.
+create or replace function ng_fix_bag(p_id uuid, p_kg numeric, p_mesh text, p_grade text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if p_kg is null or p_kg <= 0 then raise exception 'Enter the weight'; end if;
+  if coalesce(trim(p_mesh), '') = '' then raise exception 'Choose the mesh size'; end if;
+  update ng_bags set kg = p_kg, mesh = p_mesh, grade = nullif(trim(p_grade), '') where id = p_id and status <> 'sent';
+  if not found then raise exception 'This bag has already been sent'; end if;
+  return txid_current();
+end $$;
+-- One grade for many bags that have none yet
+create or replace function ng_set_grade(p_ids jsonb, p_grade text) returns bigint language plpgsql security definer set search_path = public as $$
+begin
+  perform ng_need('entry');
+  if coalesce(trim(p_grade), '') = '' then raise exception 'Choose the grade'; end if;
+  update ng_bags set grade = trim(p_grade) where id in (select x::uuid from jsonb_array_elements_text(p_ids) x) and grade is null;
+  if not found then raise exception 'These bags already have a grade'; end if;
+  return txid_current();
+end $$;
 do $$ declare f text; begin
-  foreach f in array array['ng_edit_bag(uuid, int, int, date, int, numeric, text)', 'ng_can_edit_bag()'] loop
+  foreach f in array array['ng_edit_bag(uuid, int, int, date, int, numeric, text, text)', 'ng_fix_bag(uuid, numeric, text, text)', 'ng_set_grade(jsonb, text)'] loop
     execute 'revoke execute on function ' || f || ' from public, anon, authenticated'; execute 'grant execute on function ' || f || ' to authenticated';
   end loop;
 end $$;

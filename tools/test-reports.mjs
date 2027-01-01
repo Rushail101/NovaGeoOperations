@@ -48,8 +48,12 @@ assert.deepEqual(filterOf('in', S)[2].map((x) => x[0]), ['ssr', 'stone co'])
 // Stock at the end is the stock the app shows, and one month starts where the last one ended
 const Q = S.openQ + add(S.in.filter((x) => x.date >= S.openD), (x) => x.net) - add(S.shifts.filter((x) => x.date >= S.openD), (x) => x.feed), st = S.bags.filter((b) => b.st === 'stock'), E = add(S.moves, (x) => (x.kind === 'damaged' ? -x.qty : x.qty)) - usedEmpties(S).length
 for (const k of ['month', 'quarter', 'year']) { const c = rep('stock', period(k, today)).cards.map((x) => x[1]); near(c[0], Q, 'yard'); near(c[1], st.length, 'jumbos'); near(c[2], add(st, (b) => b.kg), 'weight'); near(c[3], E, 'empties') }
-const t = rep('stock', y).tables; for (const x of t) for (let i = 1; i < x.rows.length; i++) near(x.rows[i][1], x.rows[i - 1].at(-1), x.title)
+const t = rep('stock', y).tables, byMesh = t.find((x) => /mesh/.test(x.title)); assert.equal(byMesh.total[1], st.length); near(byMesh.total[2], add(st, (b) => b.kg), 'by mesh'); near(add(byMesh.rows, (x) => x[2]), byMesh.total[2], 'mesh rows'); for (const x of t.filter((x) => x !== byMesh)) for (let i = 1; i < x.rows.length; i++) near(x.rows[i][1], x.rows[i - 1].at(-1), x.title)
 const feb = rep('stock', period('month', '2026-02-01')).tables[0]; assert.equal(feb.rows[0][1], null); assert.equal(feb.rows[0][2], 40000); assert.equal(rep('stock', period('month', '2026-01-20')).cards[0][1], null)
+// With grades: every bag is in one mesh and grade, and the lab report shows L, a, b and WI
+{ const Z = { ...S, grades: ['A', 'M'], bags: S.bags.map((b, i) => ({ ...b, grade: ['A', 'M', ''][i % 3], l: 98.37, a: 0.16, b: 0.76 })) }
+  for (const id of ['stock', 'made', 'lab']) for (const x of report(id, Z, y, today, '', now).tables) { for (const r of x.rows) assert.equal(r.length, x.cols.length, x.title); if (x.total) assert.equal(x.total.length, x.cols.length, x.title) }
+  const g = report('stock', Z, y, today, '', now).tables.find((x) => /grade/.test(x.title)); near(add(g.rows, (r) => r[2]), add(st, (b) => b.kg), 'grades'); assert.ok(g.rows.some((r) => /, A grade$/.test(r[0]))) }
 // Yield leaves out entries without the quartz fed
 assert.equal(totals(production({ shifts: [{ date: today, shift: 0, m: 1, feed: 1000, hours: 1, kwh: '' }], bags: [{ date: today, shift: 0, m: 1, kg: 900 }, { date: today, shift: 1, m: 1, kg: 5000 }] }, today, today)).yield, 90)
 // Excel file: numbers stay numbers, commas and quotes survive, nothing opens as a formula
