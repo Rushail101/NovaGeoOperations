@@ -72,3 +72,5 @@ body.ro [data-w],body.ro .slot label.btn{display:none!important}
 
 .net{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;justify-content:space-between;padding:12px 16px;border-radius:14px;border:1px solid var(--line,#8886);background:var(--pan)}.net.warn{border-color:currentColor}#netbar:empty{display:none}#netbar:not(:has(.net)){display:none}@media print{#netbar{display:none}}
 #toast span{min-width:0}#toast button{flex-shrink:0;white-space:nowrap}#dlg .li>.x{flex-shrink:0}
+.bigin{font-size:28px!important;font-weight:700;min-height:64px}.packg{grid-template-columns:1.4fr 1fr}.bigbtn{width:100%;min-height:60px;font-size:20px}@media(max-width:400px){nav button{font-size:12px}}
+.bigin{appearance:textfield;-moz-appearance:textfield}.bigin::-webkit-inner-spin-button{display:none}

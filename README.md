@@ -38,6 +38,7 @@ The old tables and the `photos` storage must stay in the project. The old code i
   (`ng_link_sync`) that gives truck weights and monthly tonnes and takes supplier and customer names. Disconnect or a new code cuts the old one.
 - Ball mills: mark a mill down with the reason (lining change, maintenance, power cut...) and running when it starts. The same stop typed in the
   shift entry too is counted once. Spare parts are under Stock, with purchase dates, use and where they are kept.
+- Pack bags: one bag at a time while it is filled (`ng_pack_bag`). The shift or day entry made later adds the hours and quartz fed to the same bags.
 - Without internet: the app opens from the device (`public/sw.js`), shows the plant as it was last loaded and keeps daily entries (shifts and bags,
   trucks and their papers, stock, parts, lab, orders, stops) on the device (`src/offline.js`). They are sent in order when the connection is back.
   Every entry has its own number (`ng_sync`, table `ng_done`), so one that is sent twice is saved once. One the database refuses stays in the

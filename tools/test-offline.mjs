@@ -31,6 +31,8 @@ await sync({ id: id(), fn: 'ng_save_shift', args: { p_date: day(1), p_shift: 0, 
 const base = await read(), b2 = base.bags.find((b) => b.m === 2).id, W = (fn, args) => ({ id: id(), seq: 1, fn, args, at: iso(0.5) })
 const day1 = [
   W('ng_save_shift', { p_date: T, p_shift: 0, p_rows: [sh(1, 3, [1010, 1005.5]), sh(2, 2, [970], { kwh: 410, down: 2, why: 'Power cut' }), { breaking: { who: ' Crew B', kg: 12000 } }] }),
+  W('ng_pack_bag', { p_id: id(), p_mill: 2, p_no: 3, p_date: T, p_shift: 0, p_kg: 1001.5, p_mesh: '200 mesh', p_at: iso(0.4) }), W('ng_pack_bag', { p_id: id(), p_mill: 1, p_no: 20, p_date: day(4), p_shift: 1, p_kg: 999, p_mesh: '200 mesh', p_at: iso(0.3) }),
+  W('ng_save_shift', { p_date: day(4), p_shift: -1, p_rows: [sh(1, 21, [980])] }), W('ng_pack_bag', { p_id: id(), p_mill: 1, p_no: 22, p_date: day(4), p_shift: 0, p_kg: 990, p_mesh: '200 mesh', p_at: iso(0.2) }),
   W('ng_save_shift', { p_date: day(1), p_shift: 0, p_rows: [sh(1, null, [], { hours: 11 }), { breaking: { who: '', kg: null } }] }),
   W('ng_save_order', { p: { id: o2, customer: 'Bharat', mesh: '200 mesh', kg: 1000, white: null, fe: 0.05, due: T, closed: false } }),
   W('ng_save_order', { p: { id: o1, customer: 'Acme', mesh: '200 mesh', kg: 60000, white: 94, fe: null, due: null, closed: false } }),
@@ -50,8 +52,15 @@ for (const x of day1) await sync({ ...x, args: x.sent })
 assert.deepEqual(flat(await read()), flat(after)); assert.equal(+(await raw(() => q('select count(*) c from ng_done')))[0].c, day1.length + 3)
 // ---- a refused entry leaves nothing behind and can be sent again
 const bad = W('ng_save_shift', { p_date: T, p_shift: 1, p_rows: [sh(1, 5, [900]), sh(2, 2, [900])] }); await assert.rejects(sync(bad), /already exists/); assert.equal((await read()).bags.length, after.bags.length)
-bad.args.p_rows[1].first = 3; await sync(bad); assert.equal((await read()).bags.length, after.bags.length + 2)
+bad.args.p_rows[1].first = 4; await sync(bad); assert.equal((await read()).bags.length, after.bags.length + 2)
 await assert.rejects(sync(W('ng_delete_truck', { p_id: tin })), /without internet/); await assert.rejects(q('select * from ng_done'), /permission/)
+// ---- bags while packing
+const pk = (x) => W('ng_pack_bag', { p_id: id(), p_mill: 1, p_no: 50, p_date: T, p_shift: 0, p_kg: 1000, p_mesh: '200 mesh', p_at: iso(0.1), ...x })
+await assert.rejects(sync(pk({ p_no: 3 })), /already exists/); await assert.rejects(sync(pk({ p_kg: 0 })), /check/); await assert.rejects(sync(pk({ p_date: day(-1) })), /future/); await assert.rejects(sync(pk({ p_shift: -1 })), /by shift/)
+assert.deepEqual((await read()).bags.filter((b) => b.date === day(4)).map((b) => [b.n, b.shift]), [[20, -1], [21, -1], [22, -1]])
+await sync(pk({ p_date: day(5), p_shift: -1, p_no: 60 })); await assert.rejects(sync(W('ng_save_shift', { p_date: day(5), p_shift: 0, p_rows: [sh(1, null, [])] })), /whole day/)
+await sync(pk({ p_date: day(6), p_shift: 0, p_no: 61 })); await raw(() => q("update ng_bags set created_at = now() - interval '72 hours' where no = 61")); me = ram; await as(ram)
+await sync(W('ng_save_shift', { p_date: day(6), p_shift: -1, p_rows: [sh(1, null, [])] })); assert.equal((await read()).bags.find((b) => b.n === 61).shift, -1); me = boss; await as(boss)
 // ---- who may
 me = eye; await as(eye); await assert.rejects(sync(W('ng_add_move', { p_id: id(), p_date: T, p_kind: 'in', p_qty: 1, p_note: '' })), /not allowed/); assert.equal((await q('select ng_offline() x'))[0].x, false)
 // ---- a supervisor's correction made yesterday evening arrives today; one from today for yesterday's entry is still refused
