@@ -11,7 +11,7 @@ export const store = { all: () => run('queue', 'readonly', (s) => s.getAll()).th
 
 // ---------- which saves can wait ----------
 // Daily entries. Corrections, deletions, pay and logins need the database, because they depend on what is there at that moment.
-export const CAN_WAIT = new Set(['ng_pack_bag', 'ng_save_shift', 'ng_add_truck', 'ng_add_move', 'ng_save_stop', 'ng_add_part', 'ng_move_part', 'ng_save_lab', 'ng_save_order', 'ng_add_paper'])
+export const CAN_WAIT = new Set(['ng_pack_bag', 'ng_pack_dust', 'ng_add_used', 'ng_save_shift', 'ng_add_truck', 'ng_add_move', 'ng_save_stop', 'ng_add_part', 'ng_move_part', 'ng_save_lab', 'ng_save_order', 'ng_add_paper'])
 
 // ---------- unsent entries shown as if they were saved ----------
 const n = (v) => (v == null || v === '' ? '' : Number(v)), up = (l, x) => { const i = l.findIndex((y) => y.id === x.id); if (i < 0) l.push(x); else l[i] = x }
@@ -31,10 +31,12 @@ const DO = {
     S.shifts.sort((x, y) => byDate(x, y) || x.shift - y.shift); S.bags.sort((x, y) => byDate(x, y) || x.n - y.n)
   },
   ng_pack_bag(S, a) { if (S.bags.some((x) => x.id === a.p_id)) return; S.bags.push({ id: a.p_id, m: a.p_mill, n: a.p_no, old: '', date: a.p_date, shift: S.shifts.some((x) => x.date === a.p_date && x.m === a.p_mill && x.shift === -1) ? -1 : a.p_shift, kg: +a.p_kg, mesh: a.p_mesh, grade: a.p_grade || '', l: '', a: '', b: '', st: 'stock', white: '', fe: '', truck: null, at: a.p_at }); S.bags.sort((x, y) => byDate(x, y) || x.n - y.n) },
+  ng_pack_dust(S, a) { if (S.dust.some((x) => x.id === a.p_id)) return; S.dust.push({ id: a.p_id, dc: true, second: !!a.p_second, m: a.p_mill, n: a.p_no, old: '', date: a.p_date, shift: -1, kg: +a.p_kg, mesh: 'DC', st: 'stock', grade: '', white: '', fe: '', truck: null, at: a.p_at }); S.dust.sort((x, y) => byDate(x, y) || x.n - y.n) },
+  ng_add_used(S, a, at) { up(S.used, { id: a.p_id, date: a.p_date, kind: a.p_kind, qty: a.p_qty, party: String(a.p_party ?? '').trim(), note: String(a.p_note ?? '').trim(), at }); S.used.sort((x, y) => byDate(x, y) || Date.parse(x.at) - Date.parse(y.at)) },
   ng_add_truck(S, { p }, at) {
     const l = S[p.dir], s = (v) => String(v ?? '').trim(); if (l.some((x) => x.id === p.id)) return
     l.push({ id: p.id, dir: p.dir, date: p.date, veh: s(p.vehicle).toUpperCase(), sup: s(p.supplier), order: p.order_id ?? null, gross: +p.gross, tare: +p.tare, net: p.gross - p.tare, inv: s(p.inv), eway: s(p.eway), pass: s(p.pass), bill: p.dir === 'in' ? n(p.bill) : '', at, old: false, papers: [] }); l.sort(byDate)
-    const on = new Set(p.bags || []); for (const b of S.bags) if (on.has(b.id)) Object.assign(b, { st: 'sent', truck: p.id })
+    const on = new Set(p.bags || []); for (const b of [...S.bags, ...(S.dust || [])]) if (on.has(b.id)) Object.assign(b, { st: 'sent', truck: p.id })
   },
   ng_add_paper(S, a, at) { const x = { id: a.p_id, truck_id: a.p_truck, kind: a.p_kind, path: a.p_path, name: a.p_name, bucket: 'ng-papers', created_at: at, waiting: true }; if (S.papers.some((y) => y.id === x.id)) return; S.papers.push(x); [...S.in, ...S.out].find((t) => t.id === a.p_truck)?.papers.push(x) },
   ng_add_move(S, a, at) { up(S.moves, { id: a.p_id, date: a.p_date, kind: a.p_kind, qty: a.p_qty, note: String(a.p_note ?? '').trim(), at }); S.moves.sort((x, y) => byDate(x, y) || Date.parse(x.at) - Date.parse(y.at)) },
@@ -62,6 +64,8 @@ export function describe({ fn, args: a }) {
   const kg = (v) => `${Number(v || 0).toLocaleString('en-IN')} kg`, d = (x) => String(x || '').split('-').reverse().join('/')
   if (fn === 'ng_save_shift') return a.p_rows.map((r) => (r.breaking ? `Breaking: ${r.breaking.who || 'cleared'}${r.breaking.kg ? `, ${kg(r.breaking.kg)}` : ''}` : `Mill ${r.mill} on ${d(a.p_date)}: ${r.operator || 'no operator'}, ran ${r.hours} h${r.feed ? `, fed ${kg(r.feed)}` : ''}${r.weights.length ? `, ${r.weights.length === 1 ? `jumbo ${r.first}` : `jumbos ${r.first} to ${r.first + r.weights.length - 1}`} (${r.weights.join(', ')} kg)` : ''}`)).join('. ')
   if (fn === 'ng_pack_bag') return `Mill ${a.p_mill}, ${d(a.p_date)}, bag ${a.p_no}, ${kg(a.p_kg)}, ${a.p_mesh}${a.p_grade ? `, ${a.p_grade} grade` : ''}`
+  if (fn === 'ng_pack_dust') return `Mill ${a.p_mill}, ${d(a.p_date)}, bag DC ${a.p_no}, ${kg(a.p_kg)}`
+  if (fn === 'ng_add_used') return `${d(a.p_date)}, ${a.p_qty} second-hand bags, ${{ in: 'bought', return: 'returned', swap: 'replacement', scrap: 'thrown away', fix: 'count correction' }[a.p_kind]}${a.p_party ? `, ${a.p_party}` : ''}`
   if (fn === 'ng_add_truck') return `${a.p.vehicle}, ${d(a.p.date)}, gross ${kg(a.p.gross)}, tare ${kg(a.p.tare)}${a.p.supplier ? `, from ${a.p.supplier}` : ''}${a.p.bags ? `, ${a.p.bags.length} jumbo${a.p.bags.length === 1 ? '' : 's'}` : ''}${a.p.inv ? `, invoice ${a.p.inv}` : ''}`
   if (fn === 'ng_add_paper') return a.p_name
   if (fn === 'ng_add_move') return `${d(a.p_date)}, ${a.p_qty} empty bags, ${{ in: 'received', damaged: 'damaged', fix: 'count correction' }[a.p_kind]}`

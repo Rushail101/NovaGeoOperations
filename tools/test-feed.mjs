@@ -11,6 +11,8 @@ assert.equal(estimate(S0, 30000), 30612); assert.equal(estimate({ loss: null }, 
 const S = { ...S0, in: [tr('2026-12-01', 200000)], shifts: [sh('2026-12-02', 1, 50000), sh('2026-12-02', 2, 0), sh('2026-12-03', 2, 0)], bags: [bag('2026-12-02', 1, 49000), bag('2026-12-02', 2, 49000), bag('2026-12-04', 1, 9800), bag('2026-11-01', 1, 70000, { old: 'NG-1-0001' })] }
 assert.deepEqual(feeds(S).map((x) => [x.date, x.m, x.kg, x.est]), [['2026-12-02', 1, 50000, false], ['2026-12-02', 2, 50000, true], ['2026-12-04', 1, 10000, true]])
 assert.equal(yard(S).kg, 90000); assert.equal(yard({ ...S, loss: null }).kg, 150000) // before the update: as it was
+// dust is quartz too: added where the feed is an estimate, already inside where the feed was entered
+{ const dc = (date, m, kg) => ({ date, m, kg, dc: true }); assert.equal(yard({ ...S, dust: [dc('2026-12-02', 1, 980), dc('2026-12-02', 2, 980), dc('2026-12-20', 1, 980)] }).kg, 90000 - 1000 - 1000) }
 // a count puts the stock right from that morning on; trucks and feed of the day itself come after it
 const C = { ...S, yard: [{ id: 'b', date: '2026-12-04', kg: 95000, note: '' }] }, y = yard(C)
 assert.equal(y.counts[0].expected, 100000); assert.equal(y.counts[0].diff, -5000); assert.equal(y.counts[0].since, null); assert.equal(y.kg, 85000)

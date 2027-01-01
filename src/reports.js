@@ -2,6 +2,7 @@
 // A report is { cards, bars, tables }. A table is { title, cols: [[heading, type]], rows, total, note, big }. Types: text, date, kg, t (kilos shown as tonnes), n, n1, pct, pp, rs.
 import { labour } from './labour.js'
 import { marked } from './mills.js'
+import { KINDS, signed, filledUsed, sellers } from './dust.js'
 import { estimate, yard as yardOf } from './feed.js'
 import { byInvoice, bySupplier } from './short.js'
 
@@ -26,7 +27,7 @@ export function periods(kind, first, today) {
   for (; x.from <= today;) { out.unshift(x); const [y, m, d] = x.to.split('-').map(Number); x = period(kind, local(new Date(y, m - 1, d + 1))) }
   return out
 }
-export const firstDate = (S, today) => [...S.in, ...S.out, ...S.shifts, ...S.bags, ...S.moves, ...S.brk, ...(S.parts || []).flatMap((x) => x.mv), ...(S.stops || []).map((x) => ({ date: local(x.from) }))].reduce((a, x) => (x.date < a ? x.date : a), today)
+export const firstDate = (S, today) => [...S.in, ...S.out, ...S.shifts, ...S.bags, ...(S.dust || []), ...(S.used || []), ...S.moves, ...S.brk, ...(S.parts || []).flatMap((x) => x.mv), ...(S.stops || []).map((x) => ({ date: local(x.from) }))].reduce((a, x) => (x.date < a ? x.date : a), today)
 
 // ---------- shared arithmetic ----------
 // Yield only counts entries where the quartz fed was entered, otherwise it comes out too high
@@ -43,7 +44,7 @@ export function totals(l) {
   return { kg: sum(l, (x) => x.kg), n: sum(l, (x) => x.n), feed: fed, fed: sum(l, (x) => x.fed), est: sum(l, (x) => x.est && x.fed), hours: sum(l, (x) => x.hours), kwh: sum(l, (x) => x.kwh), yield: fed ? (sum(f, (x) => x.kg) / fed) * 100 : null, unit: pk ? sum(p, (x) => x.kwh) / (pk / 1000) : null }
 }
 // Jumbos filled before the first count of empty bags are not taken off it
-export const usedEmpties = (S) => { const f = S.moves[0]; return f ? S.bags.filter((b) => !/small bag$/.test(b.mesh)).filter((b) => b.date > f.date || (b.date === f.date && b.at >= f.at)) : [] }
+export const usedEmpties = (S) => { const f = S.moves[0]; return f ? [...S.bags.filter((b) => !/small bag$/.test(b.mesh)), ...(S.dust || []).filter((b) => !b.second)].filter((b) => b.date > f.date || (b.date === f.date && b.at >= f.at)) : [] }
 // Stops marked on the Ball mills page, cut to the dates, and what the shift entries say beyond them. Together the same hours as down()
 export function stopList(S, from, to, today, mill, now = Date.now()) {
   const out = [], a = +new Date(from + 'T00:00'), [y, m, d] = to.split('-').map(Number), z = Math.min(now, +new Date(y, m - 1, d + 1))
@@ -55,11 +56,11 @@ export function stopList(S, from, to, today, mill, now = Date.now()) {
 }
 const groupBy = (l, f) => { const m = new Map(); for (const x of l) { const n = String(f(x) || 'Not entered').trim(), k = n.toLowerCase(); (m.get(k) || m.set(k, { name: n, l: [] }).get(k)).l.push(x) } return [...m.values()] }
 // NG(1) 10-14, 17; NG(2) 3
-export const ranges = (l = []) => [...groupBy(l.filter((b) => !b.old), (b) => `NG(${b.m})`).sort((a, b) => a.name.localeCompare(b.name)).map((g) => { const out = []; for (const n of g.l.map((b) => b.n).sort((a, b) => a - b)) { const z = out.at(-1); if (z && n === z[1] + 1) z[1] = n; else out.push([n, n]) } return `${g.name} ${out.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ')}` }), ...l.filter((b) => b.old).map((b) => b.old)].join('; ')
+export const ranges = (l = []) => [...groupBy(l.filter((b) => !b.old), (b) => `NG(${b.m})${b.dc ? ' DC' : ''}`).sort((a, b) => a.name.localeCompare(b.name)).map((g) => { const out = []; for (const n of g.l.map((b) => b.n).sort((a, b) => a - b)) { const z = out.at(-1); if (z && n === z[1] + 1) z[1] = n; else out.push([n, n]) } return `${g.name} ${out.map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ')}` }), ...l.filter((b) => b.old).map((b) => b.old)].join('; ')
 const has = (v, f) => !f || String(v || '').trim().toLowerCase() === f
 const uniq = (l) => groupBy(l.filter(Boolean), (x) => x).map((x) => x.name).sort((a, b) => a.localeCompare(b))
 
-export const NAMES = [['all', 'Overview'], ['in', 'Trucks in'], ['out', 'Trucks out'], ['made', 'Production'], ['stock', 'Stock'], ['orders', 'Orders'], ['lab', 'Jumbo bags and lab'], ['stops', 'Mill stops'], ['parts', 'Spare parts'], ['labour', 'Labour']]
+export const NAMES = [['all', 'Overview'], ['in', 'Trucks in'], ['out', 'Trucks out'], ['made', 'Production'], ['stock', 'Stock'], ['orders', 'Orders'], ['lab', 'Jumbo bags and lab'], ['dust', 'DC bags and second-hand bags'], ['stops', 'Mill stops'], ['parts', 'Spare parts'], ['labour', 'Labour']]
 const BOTH = [['1', 'Mill 1'], ['2', 'Mill 2']]
 // What a report can be narrowed to: [label, "everything" label, [[value, text]]]
 export function filterOf(id, S) {
@@ -77,14 +78,15 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
     : P.months.filter((x) => x.key <= end.slice(0, 7)).map((x) => ({ key: x.key, label: x.label, of: (l) => l.filter((y) => y.date.slice(0, 7) === x.key), from: x.key + '-01', to: x.key + '-31' })))
   const by = month ? 'Day by day' : 'Month by month', first = month ? ['Date', 'date'] : ['Month', 'text']
   const bars = (title, l, v) => ({ title, months: !month, items: month ? [...Array(+end.slice(8))].map((_, i) => { const d = `${end.slice(0, 8)}${p2(i + 1)}`; return { label: String(i + 1), v: v(l.filter((x) => x.date === d)) } }) : steps().map((s) => ({ label: s.label.slice(0, 3), v: v(s.of(l)) })) })
-  const w = new Map(), n = new Map(); for (const b of S.bags) if (b.truck) { w.set(b.truck, (w.get(b.truck) || 0) + b.kg); n.set(b.truck, (n.get(b.truck) || 0) + 1) }
+  const w = new Map(), n = new Map(); for (const b of [...S.bags, ...(S.dust || [])]) if (b.truck) { w.set(b.truck, (w.get(b.truck) || 0) + b.kg); n.set(b.truck, (n.get(b.truck) || 0) + 1) }
   const load = (x) => w.get(x.id) ?? x.net
 
   if (id === 'all') {
     const I = S.in.filter(inside), O = S.out.filter(inside), M = production(S, P.from, end), T = totals(M), D = stopList(S, P.from, end, today, '', now), pay = S.pay && !S.hidePay
     const cost = pay ? P.months.filter((x) => x.key <= end.slice(0, 7)).map((x) => ({ key: x.key, c: labour(x.key, today, S) })) : [], C = sum(cost, (x) => x.c.total)
     const rows = steps([...I, ...O, ...M, ...(month ? [] : D)].map((x) => x.date)).map((s) => { const i = s.of(I), o = s.of(O), t = totals(s.of(M)); return [s.label, i.length, sum(i, (x) => x.net), t.fed, t.n, t.kg, t.yield, o.length, sum(o, load), ...(month ? [] : [sum(stopList(S, s.from, s.to > end ? end : s.to, today, '', now), (x) => x.h), ...(pay ? [cost.find((x) => x.key === s.key)?.c.total ?? 0] : [])])] })
-    return { cards: [['Quartz received', sum(I, (x) => x.net), 't', `${I.length} truck${I.length === 1 ? '' : 's'}`], ['Powder made', T.kg, 't', `${T.n} jumbo${T.n === 1 ? '' : 's'}`], ['Sent out', sum(O, load), 't', `${O.length} truck${O.length === 1 ? '' : 's'}`], ['Yield', T.yield, 'pct', T.feed ? 'where the quartz fed was entered' : 'No quartz fed is entered'], ['Mills down', sum(D, (x) => x.h), 'h', 'both mills added'], ...(pay ? [['Labour cost', C, 'rs', T.kg ? `₹${Math.round(C / (T.kg / 1000)).toLocaleString('en-IN')} a tonne made` : 'No bags filled']] : [])],
+    const DB = (S.dust || []).filter(inside)
+    return { cards: [['Quartz received', sum(I, (x) => x.net), 't', `${I.length} truck${I.length === 1 ? '' : 's'}`], ['Powder made', T.kg, 't', `${T.n} jumbo${T.n === 1 ? '' : 's'}`], ...(DB.length ? [['Dust in DC bags', sum(DB, (b) => b.kg), 't', `${DB.length} bag${DB.length === 1 ? '' : 's'}`]] : []), ['Sent out', sum(O, load), 't', `${O.length} truck${O.length === 1 ? '' : 's'}`], ['Yield', T.yield, 'pct', T.feed ? 'where the quartz fed was entered' : 'No quartz fed is entered'], ['Mills down', sum(D, (x) => x.h), 'h', 'both mills added'], ...(pay ? [['Labour cost', C, 'rs', T.kg ? `₹${Math.round(C / (T.kg / 1000)).toLocaleString('en-IN')} a tonne made` : 'No bags filled']] : [])],
       bars: bars('Powder made, tonnes', M, (l) => sum(l, (x) => x.kg)),
       tables: [{ title: by, cols: [first, ['Trucks in', 'n'], ['Quartz in (t)', 't'], ['Fed (t)', 't'], ['Jumbos', 'n'], ['Made (t)', 't'], ['Yield', 'pct'], ['Trucks out', 'n'], ['Sent (t)', 't'], ...(month ? [] : [['Down (h)', 'n1'], ...(pay ? [['Labour (₹)', 'rs']] : [])])], rows, total: ['Total', I.length, sum(I, (x) => x.net), T.fed, T.n, T.kg, T.yield, O.length, sum(O, load), ...(month ? [] : [sum(D, (x) => x.h), ...(pay ? [C] : [])])] }] }
   }
@@ -97,7 +99,7 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
         { title: 'Every truck', big: true, cols: [['Date', 'date'], ['Vehicle', 'text'], ['Supplier', 'text'], ['Gross (kg)', 'kg'], ['Tare (kg)', 'kg'], ['Net (kg)', 'kg'], ['Invoice', 'text'], ['Invoice weight (kg)', 'kg']], rows: l.map((x) => [x.date, { v: x.veh, a: 'truck', i: x.id }, x.sup, x.gross, x.tare, x.net, x.inv, x.bill === '' ? null : x.bill]), total: ['Total', '', '', sum(l, (x) => x.gross), sum(l, (x) => x.tare), kg, '', null] }] }
   }
   if (id === 'out') {
-    const bags = new Map(); for (const b of S.bags) if (b.truck) (bags.get(b.truck) || bags.set(b.truck, []).get(b.truck)).push(b)
+    const bags = new Map(); for (const b of [...S.bags, ...(S.dust || [])]) if (b.truck) (bags.get(b.truck) || bags.set(b.truck, []).get(b.truck)).push(b)
     const l = S.out.filter((x) => inside(x) && has(cust(S, x), f)), kg = sum(l, load), J = sum(l, (x) => n.get(x.id))
     const g = (title, h, fn) => ({ title, cols: [[h, 'text'], ['Trucks', 'n'], ['Jumbos', 'n'], ['Sent (t)', 't'], ['Share', 'pct']], rows: groupBy(l, fn).map((q) => [q.name, q.l.length, sum(q.l, (x) => n.get(x.id)), sum(q.l, load), (sum(q.l, load) / kg) * 100]).sort((x, y) => y[3] - x[3]), total: ['Total', l.length, J, kg, kg ? 100 : null] })
     return { cards: [['Sent out', kg, 't'], ['Trucks', l.length, 'n'], ['Jumbos', J, 'n'], ['Average truck', l.length ? kg / l.length : null, 't']], bars: bars('Sent out, tonnes', l, (a) => sum(a, load)),
@@ -109,7 +111,7 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
     const l = production(S, P.from, end, f), T = totals(l), line = (name, a) => { const t = totals(a); return [name, t.n, t.kg, t.fed, t.yield, t.hours, t.kwh || null, t.unit] }, C = [['Jumbos', 'n'], ['Made (t)', 't'], ['Fed (t)', 't'], ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n'], ['Units a tonne', 'n1']], total = line('Total', l)
     const bg = S.bags.filter((b) => inside(b) && (!f || b.m === +f))
     return { cards: [['Powder made', T.kg, 't'], ['Jumbos filled', T.n, 'n'], ['Quartz fed', T.fed, 't', T.est ? (T.feed ? 'partly estimated' : 'estimated from the jumbos') : ''], ['Yield', T.yield, 'pct'], ['Run hours', T.hours, 'n1'], ['Units a tonne', T.unit, 'n1']], bars: bars('Powder made, tonnes', l, (a) => sum(a, (x) => x.kg)),
-      tables: [{ title: 'By mill', cols: [['Mill', 'text'], ...C], rows: [1, 2].filter((m) => l.some((x) => x.m === m)).map((m) => line(`Mill ${m}`, l.filter((x) => x.m === m))), total, note: 'Yield counts only entries where the quartz fed was entered.' + (T.est ? ` ${(T.est / 1000).toLocaleString('en-IN', { maximumFractionDigits: 1 })} t of the quartz fed is estimated from the jumbos with ${S.loss}% loss.` : '') },
+      tables: [{ title: 'By mill', cols: [['Mill', 'text'], ...C], rows: [1, 2].filter((m) => l.some((x) => x.m === m)).map((m) => line(`Mill ${m}`, l.filter((x) => x.m === m))), total, note: 'Yield counts only entries where the quartz fed was entered.' + (T.est ? ` ${(T.est / 1000).toLocaleString('en-IN', { maximumFractionDigits: 1 })} t of the quartz fed is estimated from the jumbos with ${S.loss}% loss.` : '') + ((S.dust || []).some((b) => inside(b) && (!f || b.m === +f)) ? ' DC bags are not in this report. They have their own.' : '') },
         { title: 'By operator or crew', cols: [['Operator', 'text'], ...C], rows: groupBy(l, (x) => x.op).map((g) => line(g.name, g.l)).sort((a, b) => b[2] - a[2]), total },
         { title: S.grades ? 'By mesh size and grade' : 'By mesh size', cols: [[S.grades ? 'Mesh and grade' : 'Mesh size', 'text'], ['Jumbos', 'n'], ['Made (t)', 't'], ['Share', 'pct']], rows: groupBy(bg, kindOf).map((g) => [g.name, g.l.length, sum(g.l, (b) => b.kg), (sum(g.l, (b) => b.kg) / T.kg) * 100]).sort((a, b) => b[2] - a[2]), total: ['Total', T.n, T.kg, T.kg ? 100 : null] },
         { title: by, cols: [first, ...C], rows: steps(l.map((x) => x.date)).map((s) => line(s.label, s.of(l))), total },
@@ -137,6 +139,16 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
     const kg = sum(rows, (r) => r.now), nw = rows.filter((r) => local(r.o.at) >= P.from && local(r.o.at) <= end)
     return { cards: [['Sent on orders', kg, 't'], ['Still to send', sum(rows, (r) => r.left), 't', 'at the end'], ['New orders', nw.length, 'n', `${(sum(nw, (r) => r.o.kg) / 1000).toLocaleString('en-IN', { maximumFractionDigits: 1 })} t`]], bars: bars('Sent on orders, tonnes', O, (a) => sum(a, load)),
       tables: [{ title: 'Every order', cols: [['Order', 'text'], ['Customer', 'text'], ['Mesh', 'text'], ['Due', 'date'], ['Ordered (t)', 't'], ['Trucks', 'n'], ['Sent in this period (t)', 't'], ['Sent so far (t)', 't'], ['Still to send (t)', 't']], rows: rows.map((r) => [r.o.no, r.o.cust, r.o.mesh, r.o.due || null, r.o.kg, r.i.length, r.now, r.all, r.left]), total: ['Total', '', '', null, sum(rows, (r) => r.o.kg), sum(rows, (r) => r.i.length), kg, sum(rows, (r) => r.all), sum(rows, (r) => r.left)], note: 'Orders open, added or sent on in this period. A closed order has nothing left to send.' }] }
+  }
+  if (id === 'dust') {
+    const l = (S.dust || []).filter(inside), at = new Map(S.out.map((x) => [x.id, x])), gone = ((S.dust || []).filter((b) => b.truck && at.has(b.truck) && inside(at.get(b.truck)))), there = (S.dust || []).filter((b) => b.date <= end && !(b.truck && at.has(b.truck) && at.get(b.truck).date <= end)), U = (S.used || []).filter(inside)
+    const fill = filledUsed(S), upTo = (S.used || []).filter((x) => x.date <= end), empty = sum(upTo, signed) - fill.filter((b) => b.date <= end).length, kgs = (a) => sum(a, (b) => b.kg), own = sellers({ used: upTo }), now = (b) => ({ stock: 'In stock', hold: 'Set aside', sent: 'Sent' }[b.st] || b.st)
+    return { cards: [['DC bags filled', l.length, 'n'], ['Dust in them', kgs(l), 't'], ['DC bags in stock', there.length, 'n', `${(kgs(there) / 1000).toLocaleString('en-IN', { maximumFractionDigits: 2 })} t at the end`], ['Second-hand bags left', empty, 'n', 'at the end'], ['Replacements owed', sum(own, (x) => Math.max(0, x.owed)), 'n', 'at the end']], bars: bars('Dust collected, tonnes', l, kgs),
+      tables: [{ title: 'DC bags by mill', cols: [['Mill', 'text'], ['Filled', 'n'], ['Filled (t)', 't'], ['Sent', 'n'], ['Sent (t)', 't'], ['In stock at the end', 'n'], ['In stock (t)', 't']], rows: [1, 2].map((m) => { const q = (a) => a.filter((b) => b.m === m); return [`Mill ${m}`, q(l).length, kgs(q(l)), q(gone).length, kgs(q(gone)), q(there).length, kgs(q(there))] }), total: ['Total', l.length, kgs(l), gone.length, kgs(gone), there.length, kgs(there)] },
+        { title: by, cols: [first, ['DC bags', 'n'], ['Filled (t)', 't']], rows: steps(l.map((x) => x.date)).map((s) => [s.label, s.of(l).length, kgs(s.of(l))]), total: ['Total', l.length, kgs(l)] },
+        { title: 'Second-hand bags by seller', cols: [['Seller', 'text'], ['Bought', 'n'], ['Returned', 'n'], ['Replaced', 'n'], ['Still owed at the end', 'n']], rows: own.map((x) => { const q = (k) => sum(U.filter((y) => y.kind === k && y.party.trim().toLowerCase().replace(/\s+/g, ' ') === x.name.toLowerCase().replace(/\s+/g, ' ')), (y) => y.qty); return [x.name, q('in'), q('return'), q('swap'), Math.max(0, x.owed)] }), total: null },
+        { title: 'Second-hand bags, every entry', cols: [['Date', 'date'], ['What', 'text'], ['Seller', 'text'], ['Bags', 'n'], ['Note', 'text']], rows: U.map((x) => [x.date, x.kind === 'fix' ? 'Count correction' : KINDS[x.kind], x.party, signed(x), x.note]), total: null },
+        { title: 'Every DC bag', big: true, cols: [['Date', 'date'], ['Bag', 'text'], ['Weight (kg)', 'kg'], ['Filled in', 'text'], ['Now', 'text']], rows: l.map((b) => [b.date, { v: `NG(${b.m}) DC ${b.n}`, a: 'bag', i: b.id }, b.kg, b.second ? 'Second-hand bag' : 'New jumbo', now(b)]), total: null }] }
   }
   if (id === 'lab') {
     const l = S.bags.filter((b) => inside(b) && has(b.mesh, f)), avg = (a, k) => { const v = a.filter((b) => b[k] !== ''); return v.length ? sum(v, (b) => b[k]) / v.length : null }, done = l.filter((b) => b.white !== '' || b.fe !== ''), hold = l.filter((b) => b.st === 'hold')

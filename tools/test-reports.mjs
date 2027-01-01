@@ -54,6 +54,13 @@ const feb = rep('stock', period('month', '2026-02-01')).tables[0]; assert.equal(
 { const Z = { ...S, grades: ['A', 'M'], bags: S.bags.map((b, i) => ({ ...b, grade: ['A', 'M', ''][i % 3], l: 98.37, a: 0.16, b: 0.76 })) }
   for (const id of ['stock', 'made', 'lab']) for (const x of report(id, Z, y, today, '', now).tables) { for (const r of x.rows) assert.equal(r.length, x.cols.length, x.title); if (x.total) assert.equal(x.total.length, x.cols.length, x.title) }
   const g = report('stock', Z, y, today, '', now).tables.find((x) => /grade/.test(x.title)); near(add(g.rows, (r) => r[2]), add(st, (b) => b.kg), 'grades'); assert.ok(g.rows.some((r) => /, A grade$/.test(r[0]))) }
+// DC bags stay out of the powder, and have their own report that adds up
+{ const d = (i, m, kg, x = {}) => ({ id: 'd' + i, dc: true, second: true, m, n: i, old: '', date: '2026-12-10', shift: -1, kg, mesh: 'DC', st: 'stock', grade: '', white: '', fe: '', truck: null, at: '2026-12-10T10:00:00Z', ...x }), u = (date, kind, qty, party = '') => ({ id: date + kind, date, kind, qty, party, note: '', at: date + 'T01:00:00Z' })
+  const Z = { ...S, dust: [d(1, 1, 800), d(2, 2, 700), d(3, 1, 900, { second: false })], used: [u('2026-12-01', 'in', 50, 'Shree Minerals'), u('2026-12-02', 'return', 6, 'shree  minerals'), u('2026-12-05', 'swap', 4, 'Shree Minerals'), u('2026-12-06', 'scrap', 1)] }
+  for (const i of [0, 1, 2]) assert.equal(report('made', Z, y, today, '', now).cards[i][1], rep('made', y).cards[i][1])
+  const x = report('dust', Z, y, today, '', now); assert.deepEqual(x.cards.map((c) => c[1]), [3, 2400, 3, 50 - 6 + 4 - 1 - 2, 2]); assert.deepEqual(x.tables[2].rows, [['Shree Minerals', 50, 6, 4, 2]])
+  for (const q of x.tables) { for (const r of q.rows) assert.equal(r.length, q.cols.length, q.title); if (q.total) assert.equal(q.total.length, q.cols.length, q.title) }
+  assert.equal(usedEmpties(Z).length - usedEmpties(S).length, 1); assert.equal(ranges(Z.dust), 'NG(1) DC 1, 3; NG(2) DC 2') }
 // Yield leaves out entries without the quartz fed
 assert.equal(totals(production({ shifts: [{ date: today, shift: 0, m: 1, feed: 1000, hours: 1, kwh: '' }], bags: [{ date: today, shift: 0, m: 1, kg: 900 }, { date: today, shift: 1, m: 1, kg: 5000 }] }, today, today)).yield, 90)
 // Excel file: numbers stay numbers, commas and quotes survive, nothing opens as a formula

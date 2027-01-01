@@ -8,6 +8,9 @@ export function feeds(S) {
   const e = new Map(), get = (x) => { const k = `${x.date}|${x.shift}|${x.m}`; return e.get(k) || e.set(k, { date: x.date, m: x.m, feed: 0, made: 0 }).get(k) }
   for (const x of S.shifts) get(x).feed += x.feed
   for (const b of S.bags) if (!b.old) get(b).made += b.kg
+  // Dust collector bags are quartz too. Where the feed of that mill and day was entered, it already holds the dust.
+  const known = new Set(S.shifts.filter((x) => x.feed > 0).map((x) => `${x.date}|${x.m}`))
+  for (const b of S.dust || []) if (!known.has(`${b.date}|${b.m}`)) { const k = `dc|${b.date}|${b.m}`; (e.get(k) || e.set(k, { date: b.date, m: b.m, feed: 0, made: 0 }).get(k)).made += b.kg }
   return [...e.values()].map((x) => ({ date: x.date, m: x.m, kg: x.feed > 0 ? x.feed : estimate(S, x.made), est: !(x.feed > 0) })).filter((x) => x.kg > 0)
 }
 // The yard as a running account. A count is taken in the morning, before that day's trucks and feed, and puts the account right.
@@ -20,7 +23,7 @@ export function yard(S) {
     const expected = upTo(c.date), r = { ...c, expected, diff: c.kg - expected, since: last?.date || null }
     if (last) {
       const in1 = (x) => x.date >= last.date && x.date < c.date
-      r.used = last.kg + sum(S.in.filter(in1), (x) => x.net) - c.kg; r.made = sum(S.bags.filter(in1), (b) => b.kg)
+      r.used = last.kg + sum(S.in.filter(in1), (x) => x.net) - c.kg; r.made = sum([...S.bags, ...(S.dust || [])].filter(in1), (b) => b.kg)
       r.loss = r.used > 0 && r.made > 0 ? Math.round((1 - r.made / r.used) * 1000) / 10 : null
       // A count by eye can be some tonnes off, which says little about the loss until a good amount has been made
       r.sure = r.loss !== null && r.made >= 100000 && r.loss >= 0 && r.loss <= 15
