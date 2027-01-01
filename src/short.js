@@ -12,8 +12,10 @@ export function byInvoice(trucks) {
     return { key: l[0].id, sup: l[0].sup, inv: l[0].inv, date: l.at(-1).date, trucks: l, net, bill, diff: bill ? net - bill : 0, pct: bill ? ((net - bill) / bill) * 100 : 0 }
   }).sort((a, b) => b.date.localeCompare(a.date))
 }
+// Suppliers even out their invoices over two or three trucks, so only the total of a supplier says whether quartz is missing.
+// Trucks without an invoice weight are kept apart: they may explain a shortage, so a total is only short if it stays short with them.
 export function bySupplier(rows) {
   const m = {}
-  for (const r of rows.filter((x) => x.bill)) { const s = (m[c(r.sup)] ||= { sup: r.sup, n: 0, bill: 0, net: 0, short: 0 }); s.n++; s.bill += r.bill; s.net += r.net; if (isShort(r)) s.short++ }
-  return Object.values(m).map((s) => ({ ...s, diff: s.net - s.bill, pct: ((s.net - s.bill) / s.bill) * 100 })).sort((a, b) => a.diff - b.diff)
+  for (const r of rows) { const s = (m[c(r.sup)] ||= { sup: r.sup, n: 0, bill: 0, net: 0, loose: 0, looseKg: 0 }); if (r.bill) { s.n++; s.bill += r.bill; s.net += r.net } else { s.loose += r.trucks.length; s.looseKg += r.net } }
+  return Object.values(m).filter((s) => s.bill).map((s) => { const diff = s.net - s.bill, pct = (diff / s.bill) * 100; return { ...s, diff, pct, short: isShort({ diff: diff + s.looseKg, pct: ((diff + s.looseKg) / s.bill) * 100 }) } }).sort((a, b) => a.diff - b.diff)
 }
