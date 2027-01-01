@@ -27,7 +27,7 @@ const newer = (table, ...order) => all(table, ...order).catch((e) => { if (/sche
 const n = (v) => (v == null ? '' : Number(v)), s = (v) => v ?? ''
 
 export async function load(admin) {
-  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, crews, users, log, logins, sync, pack] = await Promise.all([
+  const [set, orders, trucks, papers, shifts, bags, moves, pay, breaking, stops, parts, pmoves, names, crews, users, log, logins, yard, sync, pack] = await Promise.all([
     sb.from('ng_settings').select('*').single().then(ok), all('ng_orders', 'created_at'), all('ng_trucks', 'on_date', 'created_at'), all('ng_papers', 'created_at'),
     all('ng_shifts', 'on_date', 'shift'), all('ng_bags', 'on_date', 'no'), all('ng_moves', 'on_date', 'created_at'), newer('ng_pay', 'from_date'), newer('ng_breaking', 'on_date', 'shift'),
     newer('ng_stops', 'start_at'), newer('ng_parts', 'name'), newer('ng_part_moves', 'on_date', 'created_at'), newer('ng_names', 'name'),
@@ -35,11 +35,12 @@ export async function load(admin) {
     admin ? all('ng_users', 'created_at') : [],
     admin ? sb.from('ng_log').select('id, at, who, tbl, op, old, new, undone').order('id', { ascending: false }).limit(60).then(ok) : [],
     admin ? rpc('ng_logins').catch((e) => { if (/could not find|schema cache|does not exist/i.test(e.message)) return null; throw e }) : null,
+    newer('ng_yard', 'on_date'),
     ...['ng_offline', 'ng_can_pack'].map((f) => rpc(f).catch((e) => { if (/could not find|schema cache|does not exist/i.test(e.message)) return false; throw e })),
   ])
   const tr = trucks.map((x) => ({ id: x.id, dir: x.dir, date: x.on_date, veh: x.vehicle, sup: s(x.supplier), order: x.order_id, gross: +x.gross, tare: +x.tare, net: x.gross - x.tare, inv: s(x.inv_no), eway: s(x.eway_no), pass: s(x.pass_no), bill: x.bill_kg == null ? '' : +x.bill_kg, at: x.created_at, old: x.imported, papers: papers.filter((p) => p.truck_id === x.id) }))
   return {
-    ops: set.operators, mesh: set.meshes, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date,
+    ops: set.operators, mesh: set.meshes, shiftNames: set.shift_names, restart: set.restart, low: set.low_empty, openQ: +set.open_quartz, openD: set.open_date, loss: yard && set.loss_pct != null ? +set.loss_pct : null, bucket: +set.bucket_kg || 0, yard: (yard || []).map((x) => ({ id: x.id, date: x.on_date, kg: +x.kg, note: s(x.note) })),
     orders: orders.map((x) => ({ id: x.id, no: x.no, cust: x.customer, mesh: x.mesh, kg: +x.kg, white: n(x.min_white), fe: n(x.max_fe), due: s(x.due), closed: x.closed, at: x.created_at })),
     in: tr.filter((x) => x.dir === 'in'), out: tr.filter((x) => x.dir === 'out'), papers,
     shifts: shifts.map((x) => ({ id: x.id, date: x.on_date, shift: x.shift, m: x.mill, op: s(x.operator), hours: +x.hours, feed: +x.feed_kg, down: +x.down_h, why: s(x.why), kwh: n(x.kwh), at: x.created_at })),

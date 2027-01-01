@@ -2,6 +2,7 @@
 // A report is { cards, bars, tables }. A table is { title, cols: [[heading, type]], rows, total, note, big }. Types: text, date, kg, t (kilos shown as tonnes), n, n1, pct, pp, rs.
 import { labour } from './labour.js'
 import { marked } from './mills.js'
+import { estimate, yard as yardOf } from './feed.js'
 import { byInvoice, bySupplier } from './short.js'
 
 const p2 = (n) => String(n).padStart(2, '0'), MN = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
@@ -31,14 +32,15 @@ export const firstDate = (S, today) => [...S.in, ...S.out, ...S.shifts, ...S.bag
 // Yield only counts entries where the quartz fed was entered, otherwise it comes out too high
 export function production(S, from, to, mill) {
   const e = new Map(), k = (x) => `${x.date}|${x.shift}|${x.m}`, ok = (x) => x.date >= from && x.date <= to && (!mill || x.m === +mill)
-  const get = (x) => e.get(k(x)) || e.set(k(x), { date: x.date, shift: x.shift, m: x.m, op: '', hours: 0, feed: 0, kwh: '', kg: 0, n: 0 }).get(k(x))
+  const get = (x) => e.get(k(x)) || e.set(k(x), { date: x.date, shift: x.shift, m: x.m, op: '', hours: 0, feed: 0, kwh: '', kg: 0, n: 0, own: 0 }).get(k(x))
   for (const x of S.shifts) if (ok(x)) Object.assign(get(x), { op: x.op, hours: x.hours, feed: x.feed, kwh: x.kwh })
-  for (const b of S.bags) if (ok(b)) { const x = get(b); x.kg += b.kg; x.n++ }
+  for (const b of S.bags) if (ok(b)) { const x = get(b); x.kg += b.kg; x.n++; if (!b.old) x.own += b.kg }
+  for (const x of e.values()) { x.est = !(x.feed > 0); x.fed = x.est ? estimate(S, x.own) : x.feed }
   return [...e.values()].sort((a, b) => a.date.localeCompare(b.date) || a.shift - b.shift || a.m - b.m)
 }
 export function totals(l) {
   const f = l.filter((x) => x.feed > 0), p = l.filter((x) => x.kwh !== '' && x.kg > 0), fed = sum(f, (x) => x.feed), pk = sum(p, (x) => x.kg)
-  return { kg: sum(l, (x) => x.kg), n: sum(l, (x) => x.n), feed: fed, hours: sum(l, (x) => x.hours), kwh: sum(l, (x) => x.kwh), yield: fed ? (sum(f, (x) => x.kg) / fed) * 100 : null, unit: pk ? sum(p, (x) => x.kwh) / (pk / 1000) : null }
+  return { kg: sum(l, (x) => x.kg), n: sum(l, (x) => x.n), feed: fed, fed: sum(l, (x) => x.fed), est: sum(l, (x) => x.est && x.fed), hours: sum(l, (x) => x.hours), kwh: sum(l, (x) => x.kwh), yield: fed ? (sum(f, (x) => x.kg) / fed) * 100 : null, unit: pk ? sum(p, (x) => x.kwh) / (pk / 1000) : null }
 }
 // Jumbos filled before the first count of empty bags are not taken off it
 export const usedEmpties = (S) => { const f = S.moves[0]; return f ? S.bags.filter((b) => !/small bag$/.test(b.mesh)).filter((b) => b.date > f.date || (b.date === f.date && b.at >= f.at)) : [] }
@@ -79,10 +81,10 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
   if (id === 'all') {
     const I = S.in.filter(inside), O = S.out.filter(inside), M = production(S, P.from, end), T = totals(M), D = stopList(S, P.from, end, today, '', now), pay = S.pay && !S.hidePay
     const cost = pay ? P.months.filter((x) => x.key <= end.slice(0, 7)).map((x) => ({ key: x.key, c: labour(x.key, today, S) })) : [], C = sum(cost, (x) => x.c.total)
-    const rows = steps([...I, ...O, ...M, ...(month ? [] : D)].map((x) => x.date)).map((s) => { const i = s.of(I), o = s.of(O), t = totals(s.of(M)); return [s.label, i.length, sum(i, (x) => x.net), t.feed, t.n, t.kg, t.yield, o.length, sum(o, load), ...(month ? [] : [sum(stopList(S, s.from, s.to > end ? end : s.to, today, '', now), (x) => x.h), ...(pay ? [cost.find((x) => x.key === s.key)?.c.total ?? 0] : [])])] })
-    return { cards: [['Quartz received', sum(I, (x) => x.net), 't', `${I.length} truck${I.length === 1 ? '' : 's'}`], ['Powder made', T.kg, 't', `${T.n} jumbo${T.n === 1 ? '' : 's'}`], ['Sent out', sum(O, load), 't', `${O.length} truck${O.length === 1 ? '' : 's'}`], ['Yield', T.yield, 'pct', T.feed ? 'of the quartz fed' : 'No quartz fed is entered'], ['Mills down', sum(D, (x) => x.h), 'h', 'both mills added'], ...(pay ? [['Labour cost', C, 'rs', T.kg ? `₹${Math.round(C / (T.kg / 1000)).toLocaleString('en-IN')} a tonne made` : 'No bags filled']] : [])],
+    const rows = steps([...I, ...O, ...M, ...(month ? [] : D)].map((x) => x.date)).map((s) => { const i = s.of(I), o = s.of(O), t = totals(s.of(M)); return [s.label, i.length, sum(i, (x) => x.net), t.fed, t.n, t.kg, t.yield, o.length, sum(o, load), ...(month ? [] : [sum(stopList(S, s.from, s.to > end ? end : s.to, today, '', now), (x) => x.h), ...(pay ? [cost.find((x) => x.key === s.key)?.c.total ?? 0] : [])])] })
+    return { cards: [['Quartz received', sum(I, (x) => x.net), 't', `${I.length} truck${I.length === 1 ? '' : 's'}`], ['Powder made', T.kg, 't', `${T.n} jumbo${T.n === 1 ? '' : 's'}`], ['Sent out', sum(O, load), 't', `${O.length} truck${O.length === 1 ? '' : 's'}`], ['Yield', T.yield, 'pct', T.feed ? 'where the quartz fed was entered' : 'No quartz fed is entered'], ['Mills down', sum(D, (x) => x.h), 'h', 'both mills added'], ...(pay ? [['Labour cost', C, 'rs', T.kg ? `₹${Math.round(C / (T.kg / 1000)).toLocaleString('en-IN')} a tonne made` : 'No bags filled']] : [])],
       bars: bars('Powder made, tonnes', M, (l) => sum(l, (x) => x.kg)),
-      tables: [{ title: by, cols: [first, ['Trucks in', 'n'], ['Quartz in (t)', 't'], ['Fed (t)', 't'], ['Jumbos', 'n'], ['Made (t)', 't'], ['Yield', 'pct'], ['Trucks out', 'n'], ['Sent (t)', 't'], ...(month ? [] : [['Down (h)', 'n1'], ...(pay ? [['Labour (₹)', 'rs']] : [])])], rows, total: ['Total', I.length, sum(I, (x) => x.net), T.feed, T.n, T.kg, T.yield, O.length, sum(O, load), ...(month ? [] : [sum(D, (x) => x.h), ...(pay ? [C] : [])])] }] }
+      tables: [{ title: by, cols: [first, ['Trucks in', 'n'], ['Quartz in (t)', 't'], ['Fed (t)', 't'], ['Jumbos', 'n'], ['Made (t)', 't'], ['Yield', 'pct'], ['Trucks out', 'n'], ['Sent (t)', 't'], ...(month ? [] : [['Down (h)', 'n1'], ...(pay ? [['Labour (₹)', 'rs']] : [])])], rows, total: ['Total', I.length, sum(I, (x) => x.net), T.fed, T.n, T.kg, T.yield, O.length, sum(O, load), ...(month ? [] : [sum(D, (x) => x.h), ...(pay ? [C] : [])])] }] }
   }
   if (id === 'in') {
     const l = S.in.filter((x) => inside(x) && has(x.sup, f)), kg = sum(l, (x) => x.net), inv = byInvoice(S.in).filter((r) => r.bill && inside(r) && has(r.sup, f)), sp = bySupplier(inv), d = sum(inv, (r) => r.diff), b = sum(inv, (r) => r.bill)
@@ -102,27 +104,27 @@ export function report(id, S, P, today, f = '', now = Date.now()) {
         { title: 'Every truck', big: true, note: 'Sent is the bag weights added up, or the weighbridge net if the truck went without numbered bags.', cols: [['Date', 'date'], ['Vehicle', 'text'], ['Customer', 'text'], ['Order', 'text'], ['Mesh', 'text'], ['Jumbos', 'n'], ['Sent (kg)', 'kg'], ['Gross (kg)', 'kg'], ['Tare (kg)', 'kg'], ['Weighbridge net (kg)', 'kg'], ['Invoice', 'text'], ['E-way bill', 'text'], ['Transit pass', 'text'], ['Bag numbers', 'text']], rows: l.map((x) => [x.date, { v: x.veh, a: 'truck', i: x.id }, cust(S, x), order(S, x)?.no || '', order(S, x)?.mesh || '', n.get(x.id) || 0, load(x), x.gross, x.tare, x.net, x.inv, x.eway, x.pass, ranges(bags.get(x.id))]), total: ['Total', '', '', '', '', J, kg, sum(l, (x) => x.gross), sum(l, (x) => x.tare), sum(l, (x) => x.net), '', '', '', ''] }] }
   }
   if (id === 'made') {
-    const l = production(S, P.from, end, f), T = totals(l), line = (name, a) => { const t = totals(a); return [name, t.n, t.kg, t.feed, t.yield, t.hours, t.kwh || null, t.unit] }, C = [['Jumbos', 'n'], ['Made (t)', 't'], ['Fed (t)', 't'], ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n'], ['Units a tonne', 'n1']], total = line('Total', l)
+    const l = production(S, P.from, end, f), T = totals(l), line = (name, a) => { const t = totals(a); return [name, t.n, t.kg, t.fed, t.yield, t.hours, t.kwh || null, t.unit] }, C = [['Jumbos', 'n'], ['Made (t)', 't'], ['Fed (t)', 't'], ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n'], ['Units a tonne', 'n1']], total = line('Total', l)
     const bg = S.bags.filter((b) => inside(b) && (!f || b.m === +f))
-    return { cards: [['Powder made', T.kg, 't'], ['Jumbos filled', T.n, 'n'], ['Quartz fed', T.feed, 't'], ['Yield', T.yield, 'pct'], ['Run hours', T.hours, 'n1'], ['Units a tonne', T.unit, 'n1']], bars: bars('Powder made, tonnes', l, (a) => sum(a, (x) => x.kg)),
-      tables: [{ title: 'By mill', cols: [['Mill', 'text'], ...C], rows: [1, 2].filter((m) => l.some((x) => x.m === m)).map((m) => line(`Mill ${m}`, l.filter((x) => x.m === m))), total, note: 'Yield counts only entries where the quartz fed was entered.' },
+    return { cards: [['Powder made', T.kg, 't'], ['Jumbos filled', T.n, 'n'], ['Quartz fed', T.fed, 't', T.est ? (T.feed ? 'partly estimated' : 'estimated from the jumbos') : ''], ['Yield', T.yield, 'pct'], ['Run hours', T.hours, 'n1'], ['Units a tonne', T.unit, 'n1']], bars: bars('Powder made, tonnes', l, (a) => sum(a, (x) => x.kg)),
+      tables: [{ title: 'By mill', cols: [['Mill', 'text'], ...C], rows: [1, 2].filter((m) => l.some((x) => x.m === m)).map((m) => line(`Mill ${m}`, l.filter((x) => x.m === m))), total, note: 'Yield counts only entries where the quartz fed was entered.' + (T.est ? ` ${(T.est / 1000).toLocaleString('en-IN', { maximumFractionDigits: 1 })} t of the quartz fed is estimated from the jumbos with ${S.loss}% loss.` : '') },
         { title: 'By operator or crew', cols: [['Operator', 'text'], ...C], rows: groupBy(l, (x) => x.op).map((g) => line(g.name, g.l)).sort((a, b) => b[2] - a[2]), total },
         { title: 'By mesh size', cols: [['Mesh size', 'text'], ['Jumbos', 'n'], ['Made (t)', 't'], ['Share', 'pct']], rows: groupBy(bg, (b) => b.mesh).map((g) => [g.name, g.l.length, sum(g.l, (b) => b.kg), (sum(g.l, (b) => b.kg) / T.kg) * 100]).sort((a, b) => b[2] - a[2]), total: ['Total', T.n, T.kg, T.kg ? 100 : null] },
         { title: by, cols: [first, ...C], rows: steps(l.map((x) => x.date)).map((s) => line(s.label, s.of(l))), total },
-        { title: 'Every entry', big: true, cols: [['Date', 'date'], ['Shift', 'text'], ['Mill', 'n'], ['Operator', 'text'], ['Jumbos', 'n'], ['Made (kg)', 'kg'], ['Fed (kg)', 'kg'], ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n']], rows: l.map((x) => [x.date, x.shift === -1 ? 'Whole day' : S.shiftNames[x.shift] ?? 'Shift', x.m, x.op, x.n, x.kg, x.feed, x.feed ? (x.kg / x.feed) * 100 : null, x.hours, x.kwh === '' ? null : x.kwh]), total: ['Total', '', null, '', T.n, T.kg, T.feed, T.yield, T.hours, T.kwh || null] }] }
+        { title: 'Every entry', big: true, cols: [['Date', 'date'], ['Shift', 'text'], ['Mill', 'n'], ['Operator', 'text'], ['Jumbos', 'n'], ['Made (kg)', 'kg'], ['Fed (kg)', 'kg'], ...(T.est ? [['Fed is', 'text']] : []), ['Yield', 'pct'], ['Run hours', 'n1'], ['Units (kWh)', 'n']], rows: l.map((x) => [x.date, x.shift === -1 ? 'Whole day' : S.shiftNames[x.shift] ?? 'Shift', x.m, x.op, x.n, x.kg, x.fed, ...(T.est ? [x.fed ? (x.est ? 'estimated' : 'entered') : ''] : []), x.feed ? (x.kg / x.feed) * 100 : null, x.hours, x.kwh === '' ? null : x.kwh]), total: ['Total', '', null, '', T.n, T.kg, T.fed, ...(T.est ? [''] : []), T.yield, T.hours, T.kwh || null] }] }
   }
   if (id === 'stock') {
     const next = P.kind === 'month' ? [{ label: P.label, from: P.from, to: end }] : steps().map((s) => ({ label: s.label, from: s.from, to: s.to > end ? end : s.to })), H = ['Period', 'text']
     const flow = (list, start) => { const q = (a, z) => list.filter((x) => (!a || x.date >= a) && (!z || x.date < z)); return (a, z) => ({ open: start === null || a < start ? null : sum(q('', a), (x) => x.v), l: list.filter((x) => x.date >= a && x.date <= z) }) }
     const table = (title, fl, kinds, type, note) => { const row = (label, a, z) => { const r = fl(a, z), s = sum(r.l, (x) => x.v); return [label, r.open, ...kinds.map((k) => { const v = sum(r.l.filter((x) => x.k === k[0]), (x) => x.v); return k[2] ? -v : v }), r.open === null ? (r.l.some((x) => x.k === 'open') ? s : null) : r.open + s] }; const rows = next.map((x) => row(x.label, x.from, x.to)); return { title, note, cols: [H, ['At the start', type], ...kinds.map((k) => [k[1], type]), ['At the end', type]], rows, total: month ? null : row('Total', P.from, end) } }
     // The yard count: anything before it is already in the counted weight
-    const cnt = S.openQ > 0 && S.openD, since = (x) => !cnt || x.date >= S.openD
-    const yard = [...(S.openQ ? [{ date: cnt ? S.openD : '0000', k: 'open', v: S.openQ }] : []), ...S.in.filter(since).map((x) => ({ date: x.date, k: 'in', v: x.net })), ...S.shifts.filter(since).map((x) => ({ date: x.date, k: 'fed', v: -x.feed }))]
+    const cnt = S.openQ > 0 && S.openD
+    const yard = yardOf(S).ev.map((x) => (x.date ? x : { ...x, date: '0000' })), fixed = yard.some((x) => x.k === 'count' && inside(x)), est = yard.some((x) => x.est && inside(x))
     const mv = S.moves[0], outOf = new Map(S.out.map((x) => [x.id, x.date]))
     const full = (v) => [...S.bags.map((b) => ({ date: b.date, k: 'made', v: v(b) })), ...S.bags.filter((b) => b.truck && outOf.has(b.truck)).map((b) => ({ date: outOf.get(b.truck), k: 'sent', v: -v(b) }))]
     const empty = mv ? [...S.moves.map((x, i) => ({ date: x.date, k: i ? x.kind : 'open', v: x.kind === 'damaged' ? -x.qty : x.qty })), ...usedEmpties(S).map((b) => ({ date: b.date, k: 'fill', v: -1 }))] : []
     const q = flow(yard, cnt ? S.openD : ''), j = flow(full(() => 1), ''), e = flow(empty, mv ? mv.date : null), last = (t) => (month ? t.rows[0] : t.total).at(-1)
-    const A = table('Quartz in the yard (t)', q, [...(cnt && S.openD >= P.from && S.openD <= end ? [['open', 'Counted']] : []), ['in', 'Received'], ['fed', 'Fed to the mills', 1]], 't', cnt ? `The yard was counted on the morning of ${S.openD.split('-').reverse().join('/')}. Trucks and feed before that date are part of the count and are not shown.` : '')
+    const A = table('Quartz in the yard (t)', q, [...(cnt && S.openD >= P.from && S.openD <= end ? [['open', 'Counted']] : []), ['in', 'Received'], ['fed', 'Fed to the mills', 1], ...(fixed ? [['count', 'Put right by a count']] : [])], 't', (est ? 'Quartz fed is estimated from the jumbos where it was not entered. ' : '') + (cnt ? `The yard was counted on the morning of ${S.openD.split('-').reverse().join('/')}. Trucks and feed before that date are part of the count and are not shown.` : ''))
     const B = table('Filled jumbos', j, [['made', 'Filled'], ['sent', 'Sent', 1]], 'n'), K = table('Filled jumbos by weight (t)', flow(full((b) => b.kg), ''), [['made', 'Filled'], ['sent', 'Sent', 1]], 't')
     const E = table('Empty jumbo bags', e, [...(mv && inside(mv) ? [['open', 'First count']] : []), ['in', 'Received'], ['fill', 'Filled', 1], ['damaged', 'Damaged', 1], ['fix', 'Corrections']], 'n', mv ? '' : 'The empty bags have not been counted yet. Enter them under Stock.')
     return { cards: [['Quartz in the yard', last(A), 't', 'at the end'], ['Filled jumbos', last(B), 'n', 'at the end'], ['Their weight', last(K), 't', 'at the end'], ['Empty bags', last(E), 'n', 'at the end']], tables: [A, B, K, E] }

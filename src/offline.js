@@ -60,7 +60,7 @@ export function build(base, queue) {
 // ---------- in words, for the list of waiting entries ----------
 export function describe({ fn, args: a }) {
   const kg = (v) => `${Number(v || 0).toLocaleString('en-IN')} kg`, d = (x) => String(x || '').split('-').reverse().join('/')
-  if (fn === 'ng_save_shift') return a.p_rows.map((r) => (r.breaking ? `Breaking: ${r.breaking.who || 'cleared'}${r.breaking.kg ? `, ${kg(r.breaking.kg)}` : ''}` : `Mill ${r.mill} on ${d(a.p_date)}: ${r.operator || 'no operator'}, ran ${r.hours} h, fed ${kg(r.feed)}${r.weights.length ? `, ${r.weights.length === 1 ? `jumbo ${r.first}` : `jumbos ${r.first} to ${r.first + r.weights.length - 1}`} (${r.weights.join(', ')} kg)` : ''}`)).join('. ')
+  if (fn === 'ng_save_shift') return a.p_rows.map((r) => (r.breaking ? `Breaking: ${r.breaking.who || 'cleared'}${r.breaking.kg ? `, ${kg(r.breaking.kg)}` : ''}` : `Mill ${r.mill} on ${d(a.p_date)}: ${r.operator || 'no operator'}, ran ${r.hours} h${r.feed ? `, fed ${kg(r.feed)}` : ''}${r.weights.length ? `, ${r.weights.length === 1 ? `jumbo ${r.first}` : `jumbos ${r.first} to ${r.first + r.weights.length - 1}`} (${r.weights.join(', ')} kg)` : ''}`)).join('. ')
   if (fn === 'ng_pack_bag') return `Mill ${a.p_mill}, ${d(a.p_date)}, bag ${a.p_no}, ${kg(a.p_kg)}, ${a.p_mesh}`
   if (fn === 'ng_add_truck') return `${a.p.vehicle}, ${d(a.p.date)}, gross ${kg(a.p.gross)}, tare ${kg(a.p.tare)}${a.p.supplier ? `, from ${a.p.supplier}` : ''}${a.p.bags ? `, ${a.p.bags.length} jumbo${a.p.bags.length === 1 ? '' : 's'}` : ''}${a.p.inv ? `, invoice ${a.p.inv}` : ''}`
   if (fn === 'ng_add_paper') return a.p_name
