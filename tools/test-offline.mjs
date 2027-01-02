@@ -34,6 +34,7 @@ const base = await read(), b2 = base.bags.find((b) => b.m === 2).id, W = (fn, ar
 const dc1 = id(), dc2 = id()
 const day1 = [
   W('ng_add_used', { p_id: id(), p_date: T, p_kind: 'in', p_qty: 100, p_party: ' Shree Minerals', p_note: '' }), W('ng_add_used', { p_id: id(), p_date: T, p_kind: 'return', p_qty: 8, p_party: 'Shree Minerals', p_note: 'torn' }),
+  W('ng_pack_many', { p_mill: 2, p_first: 41, p_date: T, p_shift: 0, p_mesh: '200 mesh', p_grade: 'M', p_dc: false, p_second: false, p_at: iso(0.45), p_bags: [{ id: id(), kg: 1001 }, { id: id(), kg: 1002.5 }] }), W('ng_pack_many', { p_mill: 2, p_first: 7, p_date: T, p_shift: -1, p_mesh: 'DC', p_grade: '', p_dc: true, p_second: true, p_at: iso(0.45), p_bags: [{ id: id(), kg: 700 }, { id: id(), kg: 705 }] }),
   W('ng_pack_dust', { p_id: dc1, p_mill: 1, p_no: 3, p_date: T, p_kg: 800, p_second: true, p_at: iso(0.4) }), W('ng_pack_dust', { p_id: dc2, p_mill: 1, p_no: 4, p_date: T, p_kg: 810.5, p_second: false, p_at: iso(0.3) }),
   W('ng_save_shift', { p_date: T, p_shift: 0, p_rows: [sh(1, 3, [1010, 1005.5]), sh(2, 2, [970], { kwh: 410, down: 2, why: 'Power cut' }), { breaking: { who: ' Crew B', kg: 12000 } }] }),
   W('ng_pack_bag', { p_id: id(), p_mill: 2, p_no: 3, p_date: T, p_shift: 0, p_kg: 1001.5, p_mesh: '200 mesh', p_grade: 'M', p_at: iso(0.4) }), W('ng_pack_bag', { p_id: id(), p_mill: 1, p_no: 20, p_date: day(4), p_shift: 1, p_kg: 999, p_mesh: '200 mesh', p_at: iso(0.3) }),
